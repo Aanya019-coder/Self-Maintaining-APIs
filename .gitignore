@@ -1,0 +1,21 @@
+# Secrets — never committed
+.env
+*.key
+*.secret.*
+
+# Build output
+dist/
+
+# Dependencies
+node_modules/
+
+# Runtime state
+data/
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/

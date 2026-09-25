@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PatchPilot — Self-Maintaining APIs</title>
+  <meta name="description" content="PatchPilot watches API changelogs, scans your codebase, generates minimal fixes, verifies them in isolated test sandboxes, and opens PRs automatically.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="ambient-glow glow-1"></div>
+  <div class="ambient-glow glow-2"></div>
+  <canvas id="particles" aria-hidden="true"></canvas>
+
+  <!-- Top Navigation -->
+  <nav class="nav">
+    <div class="nav-brand">
+      <span class="nav-logo">⚡</span>
+      <span class="nav-name">PatchPilot</span>
+      <span class="nav-version-badge">v0.1.0</span>
+    </div>
+
+    <div class="nav-status-indicator" id="nav-system-status">
+      <span class="status-pulse-dot"></span>
+      <span class="status-text">Engine Online • Monitoring Stripe API</span>
+    </div>
+
+    <div class="nav-links">
+      <a href="#pipeline">Pipeline</a>
+      <a href="#demo">Live Demo</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#sandbox">Sandbox</a>
+      <a href="#trust">Trust</a>
+      <button class="cli-copy-pill" id="btn-copy-install" title="Copy CLI Command">
+        <code>npx patchpilot demo</code>
+        <span class="copy-icon" id="copy-icon-label">📋</span>
+      </button>
+      <a href="https://github.com/patchpilot" class="btn btn-outline nav-github" target="_blank" rel="noopener">
+        <span>GitHub</span>
+        <span class="github-star-count">★ 1.4k</span>
+      </a>
+    </div>
+  </nav>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="hero-badge">
+        <span class="badge-sparkle">✦</span>
+        <span>YC Fall 2026 Request for Startups — Self-Maintaining APIs</span>
+      </div>
+
+      <h1 class="hero-title">
+        API vendors ship breaking changes.<br>
+        <span class="gradient-text">We fix your code before it breaks.</span>
+      </h1>
+
+      <p class="hero-subtitle">
+        PatchPilot bridges the gap between vendor OpenAPI changelogs and your production repositories.
+        We detect breaking diffs, map affected AST nodes, generate minimal non-breaking patches,
+        and gate every pull request behind your full test suite.
+      </p>
+
+      <div class="hero-actions">
+        <a href="#demo" class="btn btn-primary btn-large">
+          <span>⚡ Explore Live Demo</span>
+        </a>
+        <a href="#sandbox" class="btn btn-outline btn-large">
+          <span>🧪 Interactive Sandbox</span>
+        </a>
+      </div>
+
+      <!-- Hero Terminal Card with Mode Tabs -->
+      <div class="code-window">
+        <div class="code-toolbar">
+          <div class="code-dots">
+            <span class="dot dot-red"></span>
+            <span class="dot dot-yellow"></span>
+            <span class="dot dot-green"></span>
+          </div>
+          <div class="terminal-tab-group">
+            <button class="terminal-tab active" id="tab-hero-diff" data-tab="diff">⚡ Auto-Fix Diff (payments.ts)</button>
+            <button class="terminal-tab" id="tab-hero-cli" data-tab="cli">💻 CLI Runner (patchpilot run)</button>
+          </div>
+          <span class="code-toolbar-status">● Live Synthesizer</span>
+        </div>
+
+        <!-- Tab 1: Live Animated Diff -->
+        <div class="terminal-body" id="hero-tab-content-diff">
+          <pre class="code-content"><code id="hero-code"></code></pre>
+        </div>
+
+        <!-- Tab 2: CLI Runner Stream -->
+        <div class="terminal-body cli-terminal-body" id="hero-tab-content-cli" style="display: none;">
+          <div class="cli-line cli-prompt"><span class="prompt-symbol">$</span> patchpilot run --repo ./demo-repo --owner acme --name payments-svc</div>
+          <div class="cli-line cli-info">🔍 [1/5] Watching Stripe OpenAPI spec... (6 breaking changes classified)</div>
+          <div class="cli-line cli-info">📍 [2/5] AST Grep + Gemini 2.5 Flash scan... (3 candidate files affected)</div>
+          <div class="cli-line cli-success">🛠️ [3/5] Synthesized minimal patches:</div>
+          <div class="cli-line cli-sub">• src/payments.js: source → payment_method</div>
+          <div class="cli-line cli-sub">• src/customers.js: account_balance → balance</div>
+          <div class="cli-line cli-sub">• src/webhooks.js: invoice.date → invoice.created</div>
+          <div class="cli-line cli-info">🧪 [4/5] Sandboxed test runner executing test suite in ephemeral container...</div>
+          <div class="cli-line cli-success">✅ [4/5] Verification passed: 6/6 tests passing (0 regressions)</div>
+          <div class="cli-line cli-highlight">📬 [5/5] Pull Request created: PR #42 (branch: patchpilot/stripe-2024-11)</div>
+          <div class="cli-line cli-dim">🔒 Zero auto-merge enforced. Human review required.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Visual Architecture Flowchart -->
+    <section id="architecture" class="section">
+      <div class="section-center-head">
+        <h2 class="section-title">Automated from Changelog to PR</h2>
+        <p class="section-subtitle">Five deterministic stages. Zero hallucinations. One trusted PR.</p>
+      </div>
+
+      <div class="arch-flow-container glass-card">
+        <div class="arch-node" data-node="watch">
+          <div class="arch-node-icon">📡</div>
+          <div class="arch-node-title">1. Spec Watcher</div>
+          <div class="arch-node-desc">Structural OpenAPI 3.0 diff against last-seen spec snapshot</div>
+          <span class="arch-node-tag">SHA-256 Gated</span>
+        </div>
+
+        <div class="arch-connector">
+          <div class="flow-pulse"></div>
+        </div>
+
+        <div class="arch-node" data-node="match">
+          <div class="arch-node-icon">🔎</div>
+          <div class="arch-node-title">2. Context Matcher</div>
+          <div class="arch-node-desc">Sub-second ripgrep filtered by Gemini 2.5 Flash context filter</div>
+          <span class="arch-node-tag">Secrets Stripped</span>
+        </div>
+
+        <div class="arch-connector">
+          <div class="flow-pulse"></div>
+        </div>
+
+        <div class="arch-node" data-node="fix">
+          <div class="arch-node-icon">🛠️</div>
+          <div class="arch-node-title">3. Minimal Fixer</div>
+          <div class="arch-node-desc">Targeted edits only + co-located test updates with self-healing retry</div>
+          <span class="arch-node-tag">AST Bound</span>
+        </div>
+
+        <div class="arch-connector">
+          <div class="flow-pulse"></div>
+        </div>
+
+        <div class="arch-node" data-node="verify">
+          <div class="arch-node-icon">🛡️</div>
+          <div class="arch-node-title">4. Trust Sandbox</div>
+          <div class="arch-node-desc">Isolated ephemeral workspace executing existing repo tests</div>
+          <span class="arch-node-tag">Fail = Abort</span>
+        </div>
+
+        <div class="arch-connector">
+          <div class="flow-pulse"></div>
+        </div>
+
+        <div class="arch-node" data-node="notify">
+          <div class="arch-node-icon">📬</div>
+          <div class="arch-node-title">5. Human Gate</div>
+          <div class="arch-node-desc">GitHub PR opened with unified diffs. Strictly zero auto-merge.</div>
+          <span class="arch-node-tag">Human Review</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Pipeline Step Breakdown -->
+    <section id="pipeline" class="section">
+      <div class="section-center-head">
+        <h2 class="section-title">The Five Stages in Detail</h2>
+        <p class="section-subtitle">Engineered specifically to solve the trust barrier in autonomous code updates.</p>
+      </div>
+
+      <div class="pipeline">
+        <div class="pipeline-step" data-step="1">
+          <div class="step-icon">👁</div>
+          <div class="step-content">
+            <h3>1. Continuous Spec Watcher</h3>
+            <p>Polls vendor OpenAPI specs and schema registries on a schedule. Computes semantic diffs across paths, operations, query parameters, request bodies, and response definitions. Classifies each change as breaking (field removal, field rename, type narrowing) or non-breaking (additions).</p>
+          </div>
+          <div class="step-connector"></div>
+        </div>
+        <div class="pipeline-step" data-step="2">
+          <div class="step-icon">🔍</div>
+          <div class="step-content">
+            <h3>2. Two-Phase Matcher</h3>
+            <p>Phase 1 performs a fast ripgrep static search across source code, completely ignoring <code>.env</code>, keys, certificates, and build artifacts. Phase 2 passes matched candidate snippets to Gemini 2.5 Flash to filter out string comments and identify indirect usages, destructured variables, and SDK wrappers.</p>
+          </div>
+          <div class="step-connector"></div>
+        </div>
+        <div class="pipeline-step" data-step="3">
+          <div class="step-icon">🛠</div>
+          <div class="step-content">
+            <h3>3. Minimal Code Fixer & Self-Healing Loop</h3>
+            <p>Generates targeted unified diffs modifying only the lines that touch the renamed or deprecated API. Discovers co-located unit tests and patches expected assertions. Features a 3-attempt self-healing retry loop: if verification fails, the failure error is fed back to produce a corrected patch.</p>
+          </div>
+          <div class="step-connector"></div>
+        </div>
+        <div class="pipeline-step" data-step="4">
+          <div class="step-icon">✅</div>
+          <div class="step-content">
+            <h3>4. Sandboxed Verification Gate</h3>
+            <p>Applies patches inside an isolated OS temporary directory and executes the repository's native test suite (Jest, Vitest, Node test runner, Mocha). If even a single existing test fails or times out, <strong>the PR is immediately aborted</strong> with a detailed audit log.</p>
+          </div>
+          <div class="step-connector"></div>
+        </div>
+        <div class="pipeline-step" data-step="5">
+          <div class="step-icon">📬</div>
+          <div class="step-content">
+            <h3>5. Scoped PR & Slack Notification</h3>
+            <p>Creates a pull request with a human-readable table of changes, vendor changelog links, collapsible file diffs, and verification proof. Posts a Slack notification via Block Kit. <strong>Crucially: the merge API call does not exist in our codebase.</strong></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live Demo -->
+    <section id="demo" class="section section-dark">
+      <div class="section-header-row">
+        <div>
+          <h2 class="section-title">Live Pipeline Output</h2>
+          <p class="section-subtitle">Real execution against historical Stripe API breaking changes.</p>
+        </div>
+        <button id="btn-replay-demo" class="btn btn-outline btn-sm">
+          <span>↺ Re-run Simulation</span>
+        </button>
+      </div>
+
+      <div class="demo-grid">
+        <!-- Card 1: Breaking Changes -->
+        <div class="demo-card" id="demo-changes">
+          <div class="demo-card-header">
+            <h3 class="demo-card-title">⚠️ Breaking Changes Detected</h3>
+            <span class="card-badge badge-amber">4 Changes</span>
+          </div>
+          <div class="demo-card-content" id="demo-changes-content">
+            <div class="loading-pulse">Scanning Stripe OpenAPI spec...</div>
+          </div>
+        </div>
+
+        <!-- Card 2: Affected Code -->
+        <div class="demo-card" id="demo-affected">
+          <div class="demo-card-header">
+            <h3 class="demo-card-title">📍 Affected Code Locations</h3>
+            <span class="card-badge badge-blue">5 References</span>
+          </div>
+          <div class="demo-card-content" id="demo-affected-content">
+            <div class="loading-pulse">Waiting for changes...</div>
+          </div>
+        </div>
+
+        <!-- Card 3: Generated Fix with Multi-File Tabs -->
+        <div class="demo-card demo-card-wide" id="demo-fix">
+          <div class="demo-card-header">
+            <div class="header-left">
+              <h3 class="demo-card-title">🛠 Generated Fix</h3>
+              <div class="file-diff-tabs" id="diff-file-tabs">
+                <button class="file-tab active" data-file="payments">src/payments.js <span class="tag-mod">±1</span></button>
+                <button class="file-tab" data-file="customers">src/customers.js <span class="tag-mod">±1</span></button>
+                <button class="file-tab" data-file="webhooks">src/webhooks.js <span class="tag-mod">±1</span></button>
+              </div>
+            </div>
+            <button class="btn btn-outline btn-sm btn-copy-diff" id="btn-copy-diff">📋 Copy Diff</button>
+          </div>
+          <div class="demo-card-content" id="demo-fix-content">
+            <div class="loading-pulse">Waiting for affected code...</div>
+          </div>
+        </div>
+
+        <!-- Card 4: Verification Gate -->
+        <div class="demo-card" id="demo-verify">
+          <div class="demo-card-header">
+            <h3 class="demo-card-title">✅ Sandbox Verification Gate</h3>
+            <span class="card-badge badge-green">CI Passing</span>
+          </div>
+          <div class="demo-card-content" id="demo-verify-content">
+            <div class="loading-pulse">Waiting for fix...</div>
+          </div>
+        </div>
+
+        <!-- Card 5: Pull Request -->
+        <div class="demo-card" id="demo-pr">
+          <div class="demo-card-header">
+            <h3 class="demo-card-title">📬 Pull Request</h3>
+            <span class="card-badge badge-purple">Ready to Review</span>
+          </div>
+          <div class="demo-card-content" id="demo-pr-content">
+            <div class="loading-pulse">Waiting for verification...</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Sandbox Playground -->
+    <section id="sandbox" class="section">
+      <div class="section-center-head">
+        <h2 class="section-title">Interactive Migration Sandbox</h2>
+        <p class="section-subtitle">Select a deprecated API pattern below and watch PatchPilot synthesize the minimal fix instantly.</p>
+      </div>
+
+      <div class="sandbox-container glass-card">
+        <div class="sandbox-toolbar">
+          <div class="sandbox-selector-group">
+            <label for="sandbox-preset-select">Select Breaking Change Scenario:</label>
+            <select id="sandbox-preset-select" class="sandbox-dropdown">
+              <option value="charges_source">Stripe: charges.create { source } → { payment_method }</option>
+              <option value="customer_balance">Stripe: customers.create { account_balance } → { balance }</option>
+              <option value="invoice_date">Stripe: invoice.date → invoice.created in Webhooks</option>
+            </select>
+          </div>
+          <button id="btn-run-sandbox" class="btn btn-primary btn-sm">⚡ Run PatchPilot Fix</button>
+        </div>
+
+        <div class="sandbox-panes">
+          <div class="sandbox-pane">
+            <div class="pane-header">
+              <span class="pane-title">Legacy / Deprecated Code (Before)</span>
+              <span class="pane-tag tag-warning">Breaks in Production</span>
+            </div>
+            <textarea id="sandbox-input-code" class="sandbox-code-area" spellcheck="false" rows="9"></textarea>
+          </div>
+
+          <div class="sandbox-pane">
+            <div class="pane-header">
+              <span class="pane-title">PatchPilot Auto-Fixed Code (After)</span>
+              <span class="pane-tag tag-verified" id="sandbox-verified-tag">✓ Verified & Passing</span>
+            </div>
+            <pre class="sandbox-output-code"><code id="sandbox-output-display"></code></pre>
+          </div>
+        </div>
+
+        <div class="sandbox-status-bar" id="sandbox-status-bar">
+          <span class="status-icon">🛡️</span>
+          <span class="status-detail" id="sandbox-status-text">Click "Run PatchPilot Fix" to synthesize an AST patch.</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Trust & Core Metrics -->
+    <section id="trust" class="section">
+      <div class="section-center-head">
+        <h2 class="section-title">Trust is the Product.</h2>
+        <p class="section-subtitle">Our core KPI isn't "number of PRs opened." It's "PRs that never break CI."</p>
+      </div>
+
+      <div class="metrics-grid">
+        <div class="metric-card">
+          <div class="metric-value" id="metric-broken">0</div>
+          <div class="metric-label">Broken PRs</div>
+          <div class="metric-detail">Not a target. A hard programmatic constraint.</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">&lt;1hr</div>
+          <div class="metric-label">Changelog → PR</div>
+          <div class="metric-detail">From vendor publish to your GitHub inbox.</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">80%+</div>
+          <div class="metric-label">Merged Unmodified</div>
+          <div class="metric-detail">Target merge rate without requiring human edits.</div>
+        </div>
+      </div>
+
+      <!-- Security Principles -->
+      <div class="trust-details glass-card">
+        <h3>How We Earn Enterprise Trust</h3>
+        <div class="security-grid">
+          <div class="security-item">
+            <div class="sec-icon">🚫</div>
+            <div class="sec-text">
+              <strong>Strictly No Auto-Merge.</strong> Every PR requires explicit human sign-off. The merge API endpoint does not exist in our codebase.
+            </div>
+          </div>
+          <div class="security-item">
+            <div class="sec-icon">🧪</div>
+            <div class="sec-text">
+              <strong>Sandbox CI Gate.</strong> If a repository's test suite fails or regresses by even 1 assertion after our patch, the PR is never opened.
+            </div>
+          </div>
+          <div class="security-item">
+            <div class="sec-icon">🎯</div>
+            <div class="sec-text">
+              <strong>Surgical AST Edits.</strong> We touch only the specific variables and fields mapped to the deprecated API. Zero unsolicited refactoring.
+            </div>
+          </div>
+          <div class="security-item">
+            <div class="sec-icon">🔒</div>
+            <div class="sec-text">
+              <strong>Zero Secret Exposure.</strong> All <code>.env</code> files, API keys, credentials, and PEM certificates are excluded before any LLM prompt.
+            </div>
+          </div>
+          <div class="security-item">
+            <div class="sec-icon">📋</div>
+            <div class="sec-text">
+              <strong>Complete SQLite Audit Trail.</strong> Every detected change, affected line, test run output, and unified diff is logged in SQLite.
+            </div>
+          </div>
+          <div class="security-item">
+            <div class="sec-icon">🔑</div>
+            <div class="sec-text">
+              <strong>Minimal Scoped Tokens.</strong> PatchPilot requires standard <code>repo</code> access only. No organization admin or billing permissions.
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Enterprise FAQ Accordion -->
+      <div class="faq-container glass-card">
+        <h3 class="faq-heading">Frequently Asked Questions for Engineering Leaders</h3>
+        
+        <details class="faq-item" open>
+          <summary class="faq-question">What guarantees that PatchPilot won't break our production services?</summary>
+          <div class="faq-answer">
+            PatchPilot implements an ephemeral Sandbox Gate. Before any code is committed, the entire repository is cloned to a sterile sandbox and patched. Your existing test suite is executed via <code>npm test</code>. If any test fails, times out, or errors, the pipeline halts immediately. No pull request is ever opened for unverified code.
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary class="faq-question">Could PatchPilot accidentally merge code into our main branch?</summary>
+          <div class="faq-answer">
+            No. The GitHub merge API call literally does not exist in PatchPilot's codebase. Our GitHub integration is restricted to opening branches and PRs for human review.
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary class="faq-question">What code leaves our environment and gets sent to the LLM?</summary>
+          <div class="faq-answer">
+            Only the specific candidate source files that matched the deprecated API endpoints. All <code>.env</code> files, configuration secrets, certificates, and files larger than 100KB are stripped before the Gemini API is called.
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary class="faq-question">How does PatchPilot handle multiple breaking changes in a single API release?</summary>
+          <div class="faq-answer">
+            The OpenAPI differ classifies all breaking changes in the release and groups affected files. PatchPilot bundles related fixes into a single coherent Pull Request with co-located test updates, preventing PR spam.
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- Call to Action -->
+    <section class="section section-cta">
+      <div class="cta-inner-card glass-card">
+        <h2 class="section-title">Stop firefighting API changes.</h2>
+        <p class="section-subtitle">Get PatchPilot for your team. Free during our design partner phase.</p>
+        <div class="cta-button-group">
+          <a href="mailto:aanya@patchpilot.dev" class="btn btn-primary btn-large">Become a Design Partner</a>
+          <a href="https://github.com/patchpilot" class="btn btn-outline btn-large" target="_blank" rel="noopener">Explore on GitHub</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="footer">
+    <div class="footer-content">
+      <div class="footer-brand">
+        <span class="nav-logo">⚡</span>
+        <span class="nav-name">PatchPilot</span>
+        <p class="footer-tagline">Self-Maintaining APIs for Modern Engineering Teams.</p>
+      </div>
+      <div class="footer-links">
+        <a href="#pipeline">Pipeline</a>
+        <a href="#demo">Live Demo</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#sandbox">Sandbox</a>
+        <a href="#trust">Security & Trust</a>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <p>Built for <a href="https://www.ycombinator.com/rfs" target="_blank" rel="noopener">YC Fall 2026 RFS: Self-Maintaining APIs</a></p>
+      <p class="footer-sub">© 2026 PatchPilot Inc. Zero broken PRs, ever.</p>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

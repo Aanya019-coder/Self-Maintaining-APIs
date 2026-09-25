@@ -1,0 +1,203 @@
+{
+  "openapi": "3.0.0",
+  "info": {
+    "title": "Stripe API",
+    "version": "2024-04-10"
+  },
+  "paths": {
+    "/v1/charges": {
+      "post": {
+        "operationId": "CreateCharge",
+        "summary": "Create a charge",
+        "deprecated": true,
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "amount": { "type": "integer", "description": "Amount in cents" },
+                  "currency": { "type": "string" },
+                  "payment_method": { "type": "string", "description": "ID of the PaymentMethod to use for this charge" },
+                  "description": { "type": "string" },
+                  "customer": { "type": "string" }
+                },
+                "required": ["amount", "currency"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Charge" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/customers": {
+      "post": {
+        "operationId": "CreateCustomer",
+        "summary": "Create a customer",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "email": { "type": "string" },
+                  "name": { "type": "string" },
+                  "payment_method": { "type": "string", "description": "Default payment method ID" },
+                  "balance": { "type": "integer", "description": "Customer balance in cents (renamed from account_balance)" },
+                  "description": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Customer" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/invoices": {
+      "post": {
+        "operationId": "CreateInvoice",
+        "summary": "Create an invoice",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "customer": { "type": "string" },
+                  "description": { "type": "string" },
+                  "auto_advance": { "type": "boolean" }
+                },
+                "required": ["customer"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Invoice" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/payment_intents": {
+      "post": {
+        "operationId": "CreatePaymentIntent",
+        "summary": "Create a PaymentIntent",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "amount": { "type": "integer" },
+                  "currency": { "type": "string" },
+                  "payment_method": { "type": "string" },
+                  "confirm": { "type": "boolean" },
+                  "description": { "type": "string" }
+                },
+                "required": ["amount", "currency"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PaymentIntent" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Charge": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "amount": { "type": "integer" },
+          "currency": { "type": "string" },
+          "payment_method": {
+            "type": "string",
+            "description": "ID of the PaymentMethod used"
+          },
+          "payment_method_details": {
+            "type": "object",
+            "description": "Details about the payment method at time of transaction",
+            "properties": {
+              "type": { "type": "string" },
+              "card": {
+                "type": "object",
+                "properties": {
+                  "brand": { "type": "string" },
+                  "last4": { "type": "string" }
+                }
+              }
+            }
+          },
+          "status": { "type": "string", "enum": ["succeeded", "pending", "failed"] },
+          "description": { "type": "string" },
+          "created": { "type": "integer", "description": "Unix timestamp" }
+        }
+      },
+      "Customer": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "email": { "type": "string" },
+          "name": { "type": "string" },
+          "balance": { "type": "integer", "description": "Current balance in cents (renamed from account_balance)" },
+          "default_payment_method": { "type": "string", "description": "ID of the default PaymentMethod" },
+          "created": { "type": "integer" }
+        }
+      },
+      "Invoice": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "customer": { "type": "string" },
+          "amount_due": { "type": "integer" },
+          "created": { "type": "integer", "description": "Timestamp when the invoice was created (replaced date field)" },
+          "status": { "type": "string", "enum": ["draft", "open", "paid", "void"] },
+          "description": { "type": "string" }
+        }
+      },
+      "PaymentIntent": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "amount": { "type": "integer" },
+          "currency": { "type": "string" },
+          "payment_method": { "type": "string" },
+          "status": { "type": "string", "enum": ["requires_payment_method", "requires_confirmation", "requires_action", "processing", "succeeded", "canceled"] },
+          "client_secret": { "type": "string" },
+          "created": { "type": "integer" }
+        }
+      }
+    }
+  }
+}
