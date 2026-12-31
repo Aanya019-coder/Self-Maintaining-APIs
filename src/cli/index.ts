@@ -88,9 +88,16 @@ program
   .option('--fixtures', 'Use fixture specs for change detection')
   .option('--skip-pr', 'Skip PR creation (dry run)')
   .option('--allow-ai', 'Consent to sending redacted code to the AI model')
+  .option('--stripe-version <version>', 'Your current Stripe API version (e.g. 2024-06-20 or 2026-09-30.endive)')
   .action(async (opts) => {
     const { config } = await import('../config.js');
     const { runPipeline } = await import('../pipeline/runner.js');
+    const { isValidStripeApiVersion } = await import('../pipeline/version.js');
+
+    if (opts.stripeVersion && !isValidStripeApiVersion(opts.stripeVersion)) {
+      console.error(styleText('red', `❌ Invalid --stripe-version "${opts.stripeVersion}". Expected YYYY-MM-DD or YYYY-MM-DD.<release>.`));
+      process.exit(1);
+    }
 
     let absPath: string | undefined;
     if (opts.repo) {
@@ -109,6 +116,7 @@ program
       useFixtures: opts.fixtures,
       skipPr: opts.skipPr,
       allowAi: Boolean(opts.allowAi),
+      stripeVersion: opts.stripeVersion,
     });
 
     console.log('\n' + styleText('bold', '📊 Pipeline Summary:'));
@@ -128,6 +136,18 @@ program
     console.log(`  Original tests:        ${runOriginalLabel}`);
     console.log(`  AI-updated tests:      ${runAiLabel}`);
     console.log(`  Verification case:     ${result.verificationStatus}${result.isDraft ? ' (DRAFT PR: NOT VERIFIED)' : ''}`);
+    if (result.lineCoverage && result.lineCoverage.length > 0) {
+      console.log('  Changed-line coverage:');
+      for (const lc of result.lineCoverage) {
+        console.log(`    • ${lc.file}:${lc.line} [${lc.status}]${lc.kind === 'removed' ? ' (removed)' : ''}`);
+      }
+      console.log('  Note: Running a line in tests does not prove it is correct.');
+    }
+    if (result.versionConflict) {
+      console.log(styleText('yellow', `  Stripe API ver:        CONFLICT (detected ${result.versionConflict.detected} vs provided ${result.versionConflict.provided}; no changes skipped)`));
+    } else if (result.versionUnknown) {
+      console.log(styleText('yellow', '  Stripe API ver:        unknown (changes not skipped)'));
+    }
     console.log(`  PR URL:                ${result.prUrl ?? 'N/A'}`);
 
     if (result.error) {
@@ -137,14 +157,28 @@ program
   });
 
 program
-  .command('report <repo-path>')
+  .command('report [repo-path]')
   .description('Read-only impact report between two Stripe OpenAPI specs (no GitHub App, API_SECRET, or Docker needed)')
+  .option('--repo <path>', 'Path to local repository')
   .requiredOption('--from <spec>', 'Old Stripe spec version tag (e.g. v2500) or JSON file path')
   .requiredOption('--to <spec>', 'New Stripe spec version tag (e.g. v2608) or JSON file path')
   .option('--allow-ai', 'Use AI (Qwen) to refine affected locations (redacts secrets)')
+  .option('--stripe-version <version>', 'Your current Stripe API version (e.g. 2024-06-20 or 2026-09-30.endive)')
   .action(async (repoPath, opts) => {
     const { runReport } = await import('../pipeline/report.js');
-    const absPath = resolve(repoPath);
+    const { isValidStripeApiVersion } = await import('../pipeline/version.js');
+
+    if (opts.stripeVersion && !isValidStripeApiVersion(opts.stripeVersion)) {
+      console.error(styleText('red', `❌ Invalid --stripe-version "${opts.stripeVersion}". Expected YYYY-MM-DD or YYYY-MM-DD.<release>.`));
+      process.exit(1);
+    }
+
+    const targetRepo = opts.repo ?? repoPath;
+    if (!targetRepo) {
+      console.error(styleText('red', '❌ Provide a repository path via --repo <path> or positional <repo-path>'));
+      process.exit(1);
+    }
+    const absPath = resolve(targetRepo);
     if (!existsSync(absPath)) {
       console.error(styleText('red', `❌ Path not found: ${absPath}`));
       process.exit(1);
@@ -156,15 +190,18 @@ program
       from: opts.from,
       to: opts.to,
       allowAi: Boolean(opts.allowAi),
+      stripeVersion: opts.stripeVersion,
     });
 
     console.log('\n' + styleText('bold', '📋 PatchPilot Read-Only Report'));
     console.log(`  Spec versions:     ${report.fromVersion} → ${report.toVersion}`);
     console.log(`  AI refinement:     ${report.usedAi ? 'enabled (--allow-ai)' : 'disabled (static grep only; pass --allow-ai to refine)'}`);
-    if (report.versionUnknown) {
+    if (report.versionConflict) {
+      console.log(styleText('yellow', `  Stripe API ver:    CONFLICT (detected ${report.versionConflict.detected} vs provided ${report.versionConflict.provided}; no changes skipped)`));
+    } else if (report.versionUnknown) {
       console.log(styleText('yellow', '  Stripe API ver:    unknown (changes not skipped)'));
-    } else if (report.stripeVersionInfo.pinnedApiVersion) {
-      console.log(`  Stripe API ver:    ${report.stripeVersionInfo.pinnedApiVersion} (SDK: ${report.stripeVersionInfo.sdkVersion ?? 'unknown'})`);
+    } else if (report.effectiveVersion) {
+      console.log(`  Stripe API ver:    ${report.effectiveVersion} (SDK: ${report.stripeVersionInfo.sdkVersion ?? 'unknown'})`);
     }
 
     console.log(`\n  Affected source files (${report.affectedFiles.length}):`);
@@ -173,10 +210,11 @@ program
     } else {
       for (const file of report.affectedFiles) {
         const locs = report.affectedLocations.filter((l) => l.file === file);
-        const lines = locs.map((l) => l.startLine).join(', ');
+        const lines = locs.map((l) => `${l.startLine} [not checked]`).join(', ');
         console.log(`    • ${file} (line(s): ${lines})`);
       }
     }
+    console.log('  Note: Read-only report does not run tests; running a line in tests does not prove it is correct.');
 
     console.log(`\n  Needs manual review (${report.manualReviewChanges.length}):`);
     if (report.manualReviewChanges.length === 0) {
@@ -245,6 +283,13 @@ program
     console.log(`  Original tests:        ${originalTestsLabel}`);
     console.log(`  AI-updated tests:      ${aiUpdatedTestsLabel}`);
     console.log(`  Verification case:     ${result.verificationStatus}${result.isDraft ? ' (would open DRAFT PR: NOT VERIFIED)' : ''}`);
+    if (result.lineCoverage && result.lineCoverage.length > 0) {
+      console.log('  Changed-line coverage:');
+      for (const lc of result.lineCoverage) {
+        console.log(`    • ${lc.file}:${lc.line} [${lc.status}]${lc.kind === 'removed' ? ' (removed)' : ''}`);
+      }
+      console.log('  Note: Running a line in tests does not prove it is correct.');
+    }
     if (result.versionUnknown) {
       console.log(styleText('yellow', '  Stripe API ver:    unknown (changes not skipped)'));
     } else if (result.stripeVersionInfo?.pinnedApiVersion) {

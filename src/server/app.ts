@@ -9,6 +9,7 @@ import { watchForChanges } from '../pipeline/watcher.js';
 import { runPipeline, type RunOptions } from '../pipeline/runner.js';
 import { enqueueSnapshotChangesForAllRepos, processPendingRepoWork } from '../pipeline/tracker.js';
 import { verifyGitHubAppInstallation } from '../pipeline/github-auth.js';
+import { isValidStripeApiVersion } from '../pipeline/version.js';
 import type { PipelineResult } from '../types.js';
 
 export interface ServerDeps {
@@ -147,9 +148,16 @@ export async function buildApp(deps: ServerDeps = {}): Promise<FastifyInstance> 
     const repo = typeof body.repo === 'string' ? body.repo : '';
     const branch = typeof body.branch === 'string' ? body.branch : undefined;
     const useFixtures = typeof body.useFixtures === 'boolean' ? body.useFixtures : undefined;
+    const stripeVersion = typeof body.stripeVersion === 'string' ? body.stripeVersion : undefined;
 
     if (!owner || !repo) {
       return reply.status(400).send({ error: 'Missing required fields: owner, repo' });
+    }
+
+    if (stripeVersion !== undefined && !isValidStripeApiVersion(stripeVersion)) {
+      return reply.status(400).send({
+        error: `Invalid stripeVersion "${stripeVersion}". Expected YYYY-MM-DD or YYYY-MM-DD.<release>.`,
+      });
     }
 
     try {
@@ -184,6 +192,7 @@ export async function buildApp(deps: ServerDeps = {}): Promise<FastifyInstance> 
       baseBranch: branch,
       useFixtures,
       allowAi: true,
+      stripeVersion,
       runId,
     }).catch(err => {
       console.error(`Pipeline run ${runId} failed:`, err);

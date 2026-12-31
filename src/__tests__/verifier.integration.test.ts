@@ -1,9 +1,35 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { verifyPatches } from '../pipeline/verifier.js';
 
-describe('verifier integration (real Docker container)', () => {
+function getDockerUnavailableReason(): string | false {
+  try {
+    const pathEnv = [
+      process.env.PATH,
+      '/Applications/OrbStack.app/Contents/MacOS/xbin',
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+      '/usr/bin',
+      '/bin',
+    ]
+      .filter(Boolean)
+      .join(':');
+    execFileSync('docker', ['info', '--format', '{{.ServerVersion}}'], {
+      timeout: 5000,
+      stdio: 'ignore',
+      env: { ...process.env, PATH: pathEnv },
+    });
+    return false;
+  } catch {
+    return 'Docker is unavailable or daemon is not running';
+  }
+}
+
+const dockerSkip = getDockerUnavailableReason();
+
+describe('verifier integration (real Docker container)', { skip: dockerSkip }, () => {
   const demoRepoPath = resolve('demo-repo');
 
   it('installs dependencies from lockfile and runs demo-repo tests inside a real isolated container', async () => {

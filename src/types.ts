@@ -42,6 +42,25 @@ export interface FilePatch {
 
 export type VerificationStatus = 'verified' | 'unverified-draft' | 'failed';
 
+export interface VersionConflict {
+  detected: string;
+  provided: string;
+}
+
+export type LineCoverageStatus =
+  | 'run by original tests'
+  | 'run only by AI-updated tests'
+  | 'not run'
+  | 'not checked';
+
+export interface ChangedLineStatus {
+  file: string;
+  line: number;
+  kind: 'changed' | 'removed';
+  text: string;
+  status: LineCoverageStatus;
+}
+
 export interface PipelineResult {
   runId: number;
   changes: BreakingChange[];
@@ -51,8 +70,10 @@ export interface PipelineResult {
   testsPassed: boolean;
   verificationStatus: VerificationStatus;
   isDraft: boolean;
+  lineCoverage?: ChangedLineStatus[];
   stripeVersionInfo?: StripeVersionInfo;
   versionUnknown?: boolean;
+  versionConflict?: VersionConflict | null;
   prUrl: string | null;
   error: string | null;
 }
@@ -68,4 +89,5 @@ export interface VerificationResult {
   patches: FilePatch[];
   sourcePatches: FilePatch[];
   testPatches: FilePatch[];
+  lineCoverage?: ChangedLineStatus[];
 }

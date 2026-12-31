@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { detectStripeVersion, filterChangesForRepo } from '../pipeline/version.js';
+import { detectStripeVersion, filterChangesForRepo, isValidStripeApiVersion } from '../pipeline/version.js';
 import { buildPrBody } from '../pipeline/notifier.js';
 import type { BreakingChange } from '../types.js';
 
@@ -100,5 +100,41 @@ describe('Stripe SDK & API version detection', () => {
       versionUnknown: true,
     });
     assert.match(prBody, /Stripe API version: Unknown/);
+  });
+
+  it('validates stripeVersion format and rejects invalid dates', () => {
+    assert.equal(isValidStripeApiVersion('2024-06-20'), true);
+    assert.equal(isValidStripeApiVersion('2026-09-30.endive'), true);
+    assert.equal(isValidStripeApiVersion('2024-13-01'), false);
+    assert.equal(isValidStripeApiVersion('not-a-version'), false);
+    assert.throws(
+      () => filterChangesForRepo(sampleChanges, { usesStripe: true, sdkLanguage: 'node', sdkVersion: '17.0.0', pinnedApiVersion: null }, 'bad-ver'),
+      /Invalid Stripe API version/
+    );
+  });
+
+  it('uses user-provided stripeVersion when code has no pinned version', () => {
+    const info = detectStripeVersion(resolve('demo-repo'));
+    const filtered = filterChangesForRepo(sampleChanges, info, '2022-11-15');
+    assert.equal(filtered.versionUnknown, false);
+    assert.equal(filtered.versionConflict, null);
+    assert.equal(filtered.effectiveVersion, '2022-11-15');
+    assert.equal(filtered.skippedChanges.length, 1);
+  });
+
+  it('flags conflict and skips no changes when detected version differs from user-provided stripeVersion', () => {
+    const info = { usesStripe: true, sdkLanguage: 'node' as const, sdkVersion: '17.0.0', pinnedApiVersion: '2022-11-15' };
+    const filtered = filterChangesForRepo(sampleChanges, info, '2024-06-20');
+    assert.deepEqual(filtered.versionConflict, { detected: '2022-11-15', provided: '2024-06-20' });
+    assert.equal(filtered.applicableChanges.length, 1);
+    assert.equal(filtered.skippedChanges.length, 0);
+
+    const prBody = buildPrBody(sampleChanges, [], undefined, {
+      stripeVersionInfo: info,
+      versionConflict: filtered.versionConflict,
+    });
+    assert.match(prBody, /2022-11-15/);
+    assert.match(prBody, /2024-06-20/);
+    assert.match(prBody, /No breaking changes were skipped/);
   });
 });

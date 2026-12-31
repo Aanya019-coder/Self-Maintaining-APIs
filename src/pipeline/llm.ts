@@ -23,6 +23,7 @@ export function createQwenClient(): LlmClient {
           model: config.qwenModel,
           messages: [{ role: 'user', content: prompt }],
           temperature: 0,
+          max_tokens: 4096,
         }),
         signal: AbortSignal.timeout(180_000),
       });

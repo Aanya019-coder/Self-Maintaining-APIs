@@ -148,7 +148,7 @@ describe('HTTP API security (API_SECRET & no repoPath)', () => {
         method: 'POST',
         url: '/api/trigger',
         headers: { authorization: `Bearer ${config.apiSecret}` },
-        payload: { owner: 'org', repo: 'app' },
+        payload: { owner: 'org', repo: 'app', stripeVersion: '2024-06-20' },
       });
       assert.equal(res.statusCode, 200);
       const json = res.json() as { runId: number; status: string };
@@ -157,8 +157,27 @@ describe('HTTP API security (API_SECRET & no repoPath)', () => {
       assert.ok(receivedOptions);
       assert.equal(receivedOptions.repoPath, undefined);
       assert.equal(receivedOptions.allowAi, true);
+      assert.equal(receivedOptions.stripeVersion, '2024-06-20');
       assert.equal(receivedOptions.owner, 'org');
       assert.equal(receivedOptions.repo, 'app');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('rejects POST /api/trigger with invalid stripeVersion (400)', async () => {
+    const app = await buildApp({
+      verifyInstallationFn: async () => 999,
+    });
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/trigger',
+        headers: { authorization: `Bearer ${config.apiSecret}` },
+        payload: { owner: 'org', repo: 'app', stripeVersion: 'invalid-version' },
+      });
+      assert.equal(res.statusCode, 400);
+      assert.match(res.body, /Invalid stripeVersion/);
     } finally {
       await app.close();
     }

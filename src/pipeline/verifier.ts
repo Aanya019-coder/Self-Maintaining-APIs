@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { config } from '../config.js';
 import { isTestFile } from './test-files.js';
-import type { FilePatch, VerificationResult } from '../types.js';
+import type { ChangedLineStatus, FilePatch, LineCoverageStatus, VerificationResult } from '../types.js';
 
 export interface CommandResult {
   exitCode: number;
@@ -60,6 +60,12 @@ export async function verifyPatches(
   const originalRes = await runSingleVerification(repoPath, sourcePatches, options);
 
   if (originalRes.passed) {
+    const lineCoverage = buildChangedLineStatuses(
+      sourcePatches,
+      originalRes.originalContents,
+      originalRes.executedLines,
+      null
+    );
     return {
       passed: true,
       status: 'verified',
@@ -71,11 +77,18 @@ export async function verifyPatches(
       patches: sourcePatches,
       sourcePatches,
       testPatches: [],
+      lineCoverage,
     };
   }
 
   // If no AI-edited tests exist (or no test suite at all), fail closed
   if (testPatches.length === 0 || originalRes.noTests) {
+    const lineCoverage = buildChangedLineStatuses(
+      sourcePatches,
+      originalRes.originalContents,
+      originalRes.executedLines,
+      null
+    );
     return {
       passed: false,
       status: 'failed',
@@ -87,6 +100,7 @@ export async function verifyPatches(
       patches,
       sourcePatches,
       testPatches,
+      lineCoverage,
     };
   }
 
@@ -95,6 +109,13 @@ export async function verifyPatches(
     repoPath,
     [...sourcePatches, ...testPatches],
     options
+  );
+
+  const lineCoverage = buildChangedLineStatuses(
+    sourcePatches,
+    originalRes.originalContents,
+    originalRes.executedLines,
+    updatedRes.executedLines
   );
 
   if (updatedRes.passed) {
@@ -109,6 +130,7 @@ export async function verifyPatches(
       patches: [...sourcePatches, ...testPatches],
       sourcePatches,
       testPatches,
+      lineCoverage,
     };
   }
 
@@ -123,6 +145,7 @@ export async function verifyPatches(
     patches,
     sourcePatches,
     testPatches,
+    lineCoverage,
   };
 }
 
@@ -130,12 +153,19 @@ async function runSingleVerification(
   repoPath: string,
   patches: FilePatch[],
   options: VerifyOptions
-): Promise<{ passed: boolean; output: string; noTests?: boolean }> {
+): Promise<{
+  passed: boolean;
+  output: string;
+  noTests?: boolean;
+  originalContents: Map<string, string>;
+  executedLines: Map<string, Set<number>> | null;
+}> {
   const runner = options.commandRunner ?? defaultCommandRunner;
   const cpuLimit = options.cpuLimit ?? '1';
   const memoryLimit = options.memoryLimit ?? '512m';
   const testTimeoutMs = options.testTimeoutMs ?? config.testTimeoutMs;
   const installTimeoutMs = options.installTimeoutMs ?? config.testTimeoutMs;
+  const originalContents = new Map<string, string>();
 
   // Fail closed if Docker is not available or daemon is not running
   const dockerCheck = await runner('docker', ['info', '--format', '{{.ServerVersion}}'], {
@@ -146,6 +176,8 @@ async function runSingleVerification(
     return {
       passed: false,
       output: `Docker is required for verification but is unavailable or not running${detail ? `: ${detail}` : ''}`,
+      originalContents,
+      executedLines: null,
     };
   }
 
@@ -164,7 +196,6 @@ async function runSingleVerification(
     });
 
     // Apply patches to the temp copy, recording original contents for coverage diffing
-    const originalContents = new Map<string, string>();
     for (const patch of patches) {
       const targetPath = join(workDir, patch.file);
       if (existsSync(targetPath)) {
@@ -177,7 +208,7 @@ async function runSingleVerification(
     const planResult = detectContainerPlan(workDir);
     if ('error' in planResult) {
       const noTests = planResult.error.includes('No test script') || planResult.error.includes('No supported test suite');
-      return { passed: false, output: planResult.error, noTests };
+      return { passed: false, output: planResult.error, noTests, originalContents, executedLines: null };
     }
 
     // Step 1: Install dependencies from lockfile (separate container, no secrets, scripts disabled)
@@ -200,6 +231,8 @@ async function runSingleVerification(
           output: installRes.timedOut
             ? `Dependency install timed out after ${installTimeoutMs}ms:\n${out}`
             : `Dependency install failed in container:\n${out}`,
+          originalContents,
+          executedLines: null,
         };
       }
     }
@@ -218,10 +251,18 @@ async function runSingleVerification(
     const testRes = await runner('docker', testDockerArgs, { timeoutMs: testTimeoutMs });
     const output = [testRes.stdout, testRes.stderr].filter(Boolean).join('\n');
 
+    const sourceOnly = patches.filter((p) => !p.isTest && !isTestFile(p.file));
+    const covDir = join(workDir, '.patchpilot-cov');
+    const executedLines = existsSync(covDir)
+      ? collectExecutedLines(covDir, sourceOnly)
+      : null;
+
     if (testRes.timedOut) {
       return {
         passed: false,
         output: `Tests timed out after ${testTimeoutMs}ms:\n${output}`,
+        originalContents,
+        executedLines,
       };
     }
 
@@ -229,30 +270,34 @@ async function runSingleVerification(
       return {
         passed: false,
         output: `Tests failed:\n${output}`,
+        originalContents,
+        executedLines,
       };
     }
 
     // Ensure tests actually executed the changed source lines when coverage is available
-    const sourceOnly = patches.filter((p) => !p.isTest && !isTestFile(p.file));
     if (sourceOnly.length > 0) {
-      const covDir = join(workDir, '.patchpilot-cov');
       if (existsSync(covDir)) {
         const unexecuted = findUnexecutedChangedLines(covDir, sourceOnly, originalContents);
         if (unexecuted.length > 0) {
           return {
             passed: false,
             output: `Tests passed but never executed changed lines:\n${unexecuted.join('\n')}\n\n${output}`,
+            originalContents,
+            executedLines,
           };
         }
       } else if (!options.commandRunner && planResult.image.startsWith('node:')) {
         return {
           passed: false,
           output: `Tests passed but no coverage data was produced to verify changed lines were executed.\n\n${output}`,
+          originalContents,
+          executedLines: null,
         };
       }
     }
 
-    return { passed: true, output };
+    return { passed: true, output, originalContents, executedLines };
   } finally {
     try {
       rmSync(workDir, { recursive: true, force: true });
@@ -415,6 +460,130 @@ interface V8CovEntry {
   functions?: {
     ranges?: { startOffset: number; endOffset: number; count: number }[];
   }[];
+}
+
+export function collectExecutedLines(
+  covDir: string,
+  sourcePatches: FilePatch[]
+): Map<string, Set<number>> {
+  const covFiles = readdirSync(covDir).filter((f) => f.endsWith('.json'));
+  const entriesBySuffix = new Map<string, V8CovEntry[]>();
+
+  for (const file of covFiles) {
+    try {
+      const parsed = JSON.parse(readFileSync(join(covDir, file), 'utf-8')) as { result?: V8CovEntry[] };
+      for (const entry of parsed.result ?? []) {
+        if (!entry.url) continue;
+        const list = entriesBySuffix.get(entry.url) ?? [];
+        list.push(entry);
+        entriesBySuffix.set(entry.url, list);
+      }
+    } catch {
+      // Ignore malformed coverage chunk
+    }
+  }
+
+  const executedByFile = new Map<string, Set<number>>();
+  for (const patch of sourcePatches) {
+    const normalizedFile = patch.file.replace(/\\/g, '/');
+    const matchingEntries: V8CovEntry[] = [];
+    for (const [url, entries] of entriesBySuffix) {
+      if (url.endsWith(`/${normalizedFile}`) || url.endsWith(normalizedFile)) {
+        matchingEntries.push(...entries);
+      }
+    }
+
+    const executed = new Set<number>();
+    const lines = patch.newContent.split('\n');
+    let offset = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const spanStart = offset;
+      const spanEnd = offset + lines[i].length;
+      offset += lines[i].length + 1;
+
+      for (const entry of matchingEntries) {
+        let hit = false;
+        for (const fn of entry.functions ?? []) {
+          for (const r of fn.ranges ?? []) {
+            if (r.count > 0 && r.startOffset <= spanEnd && r.endOffset > spanStart) {
+              hit = true;
+              break;
+            }
+          }
+          if (hit) break;
+        }
+        if (hit) {
+          executed.add(i + 1);
+          break;
+        }
+      }
+    }
+
+    executedByFile.set(patch.file, executed);
+  }
+
+  return executedByFile;
+}
+
+export function buildChangedLineStatuses(
+  sourcePatches: FilePatch[],
+  originalContents: Map<string, string>,
+  phase1Executed: Map<string, Set<number>> | null,
+  phase2Executed: Map<string, Set<number>> | null
+): ChangedLineStatus[] {
+  const results: ChangedLineStatus[] = [];
+
+  for (const patch of sourcePatches) {
+    const oldContent = originalContents.get(patch.file) ?? '';
+    const oldLines = oldContent.split('\n');
+    const newLines = patch.newContent.split('\n');
+    const changedLines = getChangedLineNumbers(oldContent, patch.newContent);
+
+    const p1Set = phase1Executed?.get(patch.file);
+    const p2Set = phase2Executed?.get(patch.file);
+    const hasCoverageData = phase1Executed !== null || phase2Executed !== null;
+
+    for (const lineNum of changedLines) {
+      let status: LineCoverageStatus;
+      if (!hasCoverageData) {
+        status = 'not checked';
+      } else if (p1Set?.has(lineNum)) {
+        status = 'run by original tests';
+      } else if (p2Set?.has(lineNum)) {
+        status = 'run only by AI-updated tests';
+      } else {
+        status = 'not run';
+      }
+
+      results.push({
+        file: patch.file,
+        line: lineNum,
+        kind: 'changed',
+        text: (newLines[lineNum - 1] ?? '').trim(),
+        status,
+      });
+    }
+
+    // Any non-comment lines removed from the old file (beyond newLines length or deleted at EOF)
+    const newSet = new Set(newLines);
+    for (let i = 0; i < oldLines.length; i++) {
+      const trimmed = oldLines[i].trim();
+      if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*')) {
+        continue;
+      }
+      if ((i >= newLines.length || newLines[i] === '') && !newSet.has(oldLines[i])) {
+        results.push({
+          file: patch.file,
+          line: i + 1,
+          kind: 'removed',
+          text: trimmed,
+          status: 'not checked',
+        });
+      }
+    }
+  }
+
+  return results;
 }
 
 export function findUnexecutedChangedLines(

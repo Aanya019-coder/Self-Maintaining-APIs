@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { verifyPatches, type CommandRunner } from '../pipeline/verifier.js';
+import { buildChangedLineStatuses, verifyPatches, type CommandRunner } from '../pipeline/verifier.js';
 
 describe('verifier pipeline stage (containerized)', () => {
   const demoRepoPath = resolve('demo-repo');
@@ -289,5 +289,37 @@ describe('verifier pipeline stage (containerized)', () => {
     assert.equal(result.passed, false);
     assert.equal(result.status, 'failed');
     assert.match(result.output, /never executed changed lines/);
+  });
+
+  it('labels changed lines: run by original tests, run only by AI-updated tests, not run, and not checked for removed/no-cov', () => {
+    const patches = [
+      {
+        file: 'src/app.js',
+        newContent: 'const a = 1;\nconst b = 2;\nconst c = 3;\n',
+        diff: '',
+        explanation: 'fix',
+        isTest: false,
+      },
+    ];
+    const originalContents = new Map([
+      ['src/app.js', 'const a = 0;\nconst b = 0;\nconst c = 0;\nconst removedLine = 99;\n'],
+    ]);
+
+    // With Phase 1 + Phase 2 coverage data
+    const statuses = buildChangedLineStatuses(
+      patches,
+      originalContents,
+      new Map([['src/app.js', new Set([1])]]),
+      new Map([['src/app.js', new Set([1, 2])]])
+    );
+
+    assert.equal(statuses.find((s) => s.line === 1 && s.kind === 'changed')?.status, 'run by original tests');
+    assert.equal(statuses.find((s) => s.line === 2 && s.kind === 'changed')?.status, 'run only by AI-updated tests');
+    assert.equal(statuses.find((s) => s.line === 3 && s.kind === 'changed')?.status, 'not run');
+    assert.equal(statuses.find((s) => s.kind === 'removed')?.status, 'not checked');
+
+    // Without coverage data, every line must be 'not checked'
+    const noCovStatuses = buildChangedLineStatuses(patches, originalContents, null, null);
+    assert.ok(noCovStatuses.every((s) => s.status === 'not checked'));
   });
 });

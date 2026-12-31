@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { extname, join } from 'node:path';
-import type { BreakingChange, StripeVersionInfo } from '../types.js';
+import type { BreakingChange, StripeVersionInfo, VersionConflict } from '../types.js';
 
 const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'coverage', '__pycache__']);
 const CODE_EXTENSIONS = new Set(['.ts', '.js', '.tsx', '.jsx', '.mjs', '.cjs', '.py', '.rb', '.go', '.java']);
@@ -170,30 +170,75 @@ function extractDatePrefix(version: string | undefined | null): string | null {
   return match ? match[1] : null;
 }
 
+export function isValidStripeApiVersion(version: string): boolean {
+  const match = version.match(/^(\d{4})-(\d{2})-(\d{2})(?:\.[a-z0-9_-]+)?$/i);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
+
 export interface VersionFilterResult {
   applicableChanges: BreakingChange[];
   skippedChanges: BreakingChange[];
   versionUnknown: boolean;
+  versionConflict: VersionConflict | null;
+  effectiveVersion: string | null;
 }
 
 /**
- * Filters breaking changes based on the repo's Stripe SDK & pinned API version.
+ * Filters breaking changes based on the repo's Stripe SDK & pinned/provided API version.
+ * - If providedVersion is invalid, throws an error.
  * - If the repo does not use Stripe: skips all changes.
- * - If the repo's pinned API version or a change's specVersion is unknown:
- *   does NOT skip the change and flags versionUnknown = true.
- * - If pinnedApiVersion < change.specVersion: skips the change (repo is pinned to an older API version).
+ * - If detected pinnedApiVersion conflicts with providedVersion: flags versionConflict
+ *   and does NOT skip any change.
+ * - If effective version or a change's specVersion is unknown: does NOT skip and flags versionUnknown.
+ * - If effectiveVersion < change.specVersion: skips the change.
  */
 export function filterChangesForRepo(
   changes: BreakingChange[],
-  info: StripeVersionInfo
+  info: StripeVersionInfo,
+  providedVersion?: string
 ): VersionFilterResult {
-  if (!info.usesStripe) {
-    return { applicableChanges: [], skippedChanges: changes, versionUnknown: false };
+  if (providedVersion !== undefined && !isValidStripeApiVersion(providedVersion)) {
+    throw new Error(
+      `Invalid Stripe API version "${providedVersion}". Expected YYYY-MM-DD or YYYY-MM-DD.<release> (e.g. 2024-06-20 or 2026-09-30.endive).`
+    );
   }
 
-  const pinnedDate = extractDatePrefix(info.pinnedApiVersion);
+  if (!info.usesStripe) {
+    return {
+      applicableChanges: [],
+      skippedChanges: changes,
+      versionUnknown: false,
+      versionConflict: null,
+      effectiveVersion: null,
+    };
+  }
+
+  if (info.pinnedApiVersion && providedVersion && info.pinnedApiVersion !== providedVersion) {
+    return {
+      applicableChanges: changes,
+      skippedChanges: [],
+      versionUnknown: false,
+      versionConflict: { detected: info.pinnedApiVersion, provided: providedVersion },
+      effectiveVersion: null,
+    };
+  }
+
+  const effectiveVersion = info.pinnedApiVersion ?? providedVersion ?? null;
+  const pinnedDate = extractDatePrefix(effectiveVersion);
   if (!pinnedDate) {
-    return { applicableChanges: changes, skippedChanges: [], versionUnknown: true };
+    return {
+      applicableChanges: changes,
+      skippedChanges: [],
+      versionUnknown: true,
+      versionConflict: null,
+      effectiveVersion: null,
+    };
   }
 
   const applicableChanges: BreakingChange[] = [];
@@ -215,5 +260,11 @@ export function filterChangesForRepo(
     }
   }
 
-  return { applicableChanges, skippedChanges, versionUnknown };
+  return {
+    applicableChanges,
+    skippedChanges,
+    versionUnknown,
+    versionConflict: null,
+    effectiveVersion,
+  };
 }

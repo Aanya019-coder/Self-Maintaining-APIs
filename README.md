@@ -73,8 +73,8 @@ npm install
 npm run build
 
 # Compare two published Stripe OpenAPI releases (or local spec JSON files)
-node dist/cli/index.js report ./demo-repo --from v2500 --to v2608
-node dist/cli/index.js report ./demo-repo --from fixtures/stripe-spec-old.json --to fixtures/stripe-spec-new.json
+node dist/cli/index.js report --repo ./demo-repo --from v2500 --to v2608
+node dist/cli/index.js report --repo ./demo-repo --from fixtures/stripe-spec-old.json --to fixtures/stripe-spec-new.json
 ```
 
 Pass `--allow-ai` (requires `QWEN_API_KEY` in `.env`) to refine static matches with Qwen after redacting in-file secrets.

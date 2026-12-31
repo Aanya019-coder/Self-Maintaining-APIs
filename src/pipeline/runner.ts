@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { simpleGit } from 'simple-git';
 import { getDb } from '../db/schema.js';
 import { watchForChanges } from './watcher.js';
-import { detectStripeVersion, filterChangesForRepo } from './version.js';
+import { detectStripeVersion, filterChangesForRepo, isValidStripeApiVersion } from './version.js';
 import { getInstallationToken } from './github-auth.js';
 import { matchAffectedCode } from './matcher.js';
 import { generateFixes } from './fixer.js';
@@ -21,6 +21,7 @@ export interface RunOptions {
   useFixtures?: boolean;
   skipPr?: boolean;
   allowAi?: boolean;
+  stripeVersion?: string;
   runId?: number;
   changes?: BreakingChange[];
 }
@@ -31,7 +32,13 @@ export interface RunOptions {
  * The entire run is tracked in SQLite for audit and dashboard display.
  */
 export async function runPipeline(options: RunOptions): Promise<PipelineResult> {
-  const { owner, repo, baseBranch = 'main', useFixtures = false, skipPr = false, allowAi = false } = options;
+  const { owner, repo, baseBranch = 'main', useFixtures = false, skipPr = false, allowAi = false, stripeVersion } = options;
+
+  if (stripeVersion !== undefined && !isValidStripeApiVersion(stripeVersion)) {
+    throw new Error(
+      `Invalid Stripe API version "${stripeVersion}". Expected YYYY-MM-DD or YYYY-MM-DD.<release> (e.g. 2024-06-20 or 2026-09-30.endive).`
+    );
+  }
 
   const db = getDb();
   let runId = options.runId;
@@ -95,13 +102,18 @@ export async function runPipeline(options: RunOptions): Promise<PipelineResult> 
 
     // Stage 1.5: Detect Stripe SDK & pinned API version
     const stripeVersionInfo = detectStripeVersion(repoPath);
-    const { applicableChanges, skippedChanges, versionUnknown } = filterChangesForRepo(
+    const { applicableChanges, skippedChanges, versionUnknown, versionConflict, effectiveVersion } = filterChangesForRepo(
       detectedChanges,
-      stripeVersionInfo
+      stripeVersionInfo,
+      stripeVersion
     );
 
-    if (skippedChanges.length > 0) {
-      console.log(`⏭  Skipped ${skippedChanges.length} change(s) not affecting pinned Stripe API version (${stripeVersionInfo.pinnedApiVersion ?? 'N/A'})`);
+    if (versionConflict) {
+      console.log(
+        `⚠️  Stripe API version conflict: detected "${versionConflict.detected}" in code vs provided "${versionConflict.provided}" — NOT skipping any changes.`
+      );
+    } else if (skippedChanges.length > 0) {
+      console.log(`⏭  Skipped ${skippedChanges.length} change(s) not affecting Stripe API version (${effectiveVersion ?? 'N/A'})`);
     }
     if (versionUnknown) {
       console.log('⚠️  Stripe API version is unknown — breaking changes were NOT skipped.');
@@ -121,6 +133,7 @@ export async function runPipeline(options: RunOptions): Promise<PipelineResult> 
         isDraft: false,
         stripeVersionInfo,
         versionUnknown,
+        versionConflict,
         prUrl: null,
         error: null,
       };
@@ -147,6 +160,7 @@ export async function runPipeline(options: RunOptions): Promise<PipelineResult> 
         isDraft: false,
         stripeVersionInfo,
         versionUnknown,
+        versionConflict,
         prUrl: null,
         error: null,
       };
@@ -223,8 +237,10 @@ export async function runPipeline(options: RunOptions): Promise<PipelineResult> 
         testsPassed: false,
         verificationStatus: 'failed',
         isDraft: false,
+        lineCoverage: verification.lineCoverage,
         stripeVersionInfo,
         versionUnknown,
+        versionConflict,
         prUrl: null,
         error: 'Tests failed after patching',
       };
@@ -248,8 +264,10 @@ export async function runPipeline(options: RunOptions): Promise<PipelineResult> 
         changes: applicableChanges,
         patches: verification.patches,
         verification,
+        stripeVersion,
         stripeVersionInfo,
         versionUnknown,
+        versionConflict,
         runId,
       });
       console.log(`🎉 PR opened: ${prUrl}`);
@@ -269,8 +287,10 @@ export async function runPipeline(options: RunOptions): Promise<PipelineResult> 
       testsPassed: true,
       verificationStatus: verification.status,
       isDraft,
+      lineCoverage: verification.lineCoverage,
       stripeVersionInfo,
       versionUnknown,
+      versionConflict,
       prUrl,
       error: null,
     };

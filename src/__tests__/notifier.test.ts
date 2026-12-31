@@ -66,6 +66,9 @@ describe('notifier PR formatting', () => {
       patches: [sourcePatch, testPatch],
       sourcePatches: [sourcePatch],
       testPatches: [testPatch],
+      lineCoverage: [
+        { file: 'src/payments.js', line: 10, kind: 'changed', text: 'payment_method: token', status: 'run only by AI-updated tests' },
+      ],
     };
 
     const body = buildPrBody(changes, [sourcePatch, testPatch], verification);
@@ -74,5 +77,8 @@ describe('notifier PR formatting', () => {
     assert.ok(body.includes('AssertionError: expected source to exist'));
     assert.ok(body.includes('AI-Edited Tests (Separate)'));
     assert.ok(body.includes('tests/payments.test.js (AI-edited test)'));
+    assert.ok(body.includes('Changed-Line Test Coverage'));
+    assert.ok(body.includes('run only by AI-updated tests'));
+    assert.ok(body.includes('Running a line in tests does not prove it is correct'));
   });
 });

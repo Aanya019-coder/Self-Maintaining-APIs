@@ -5,7 +5,7 @@ import { detectStripeVersion, filterChangesForRepo } from './version.js';
 import { buildSearchTerms, collectCodeFiles, matchAffectedCode, staticGrep } from './matcher.js';
 import { isTestFile } from './test-files.js';
 import type { LlmClient } from './llm.js';
-import type { AffectedLocation, BreakingChange, StripeVersionInfo } from '../types.js';
+import type { AffectedLocation, BreakingChange, StripeVersionInfo, VersionConflict } from '../types.js';
 
 export const UNINSPECTED_SPEC_AREAS = [
   'Query, path, header, and cookie parameters',
@@ -21,6 +21,7 @@ export interface ReportOptions {
   from: string;
   to: string;
   allowAi?: boolean;
+  stripeVersion?: string;
   llmClient?: LlmClient;
 }
 
@@ -28,7 +29,9 @@ export interface ReportResult {
   fromVersion: string;
   toVersion: string;
   stripeVersionInfo: StripeVersionInfo;
+  effectiveVersion: string | null;
   versionUnknown: boolean;
+  versionConflict: VersionConflict | null;
   usedAi: boolean;
   autoFixableChanges: BreakingChange[];
   manualReviewChanges: BreakingChange[];
@@ -82,7 +85,11 @@ export async function runReport(options: ReportOptions): Promise<ReportResult> {
   }));
 
   const stripeVersionInfo = detectStripeVersion(absRepoPath);
-  const { applicableChanges, versionUnknown } = filterChangesForRepo(rawChanges, stripeVersionInfo);
+  const { applicableChanges, versionUnknown, versionConflict, effectiveVersion } = filterChangesForRepo(
+    rawChanges,
+    stripeVersionInfo,
+    options.stripeVersion
+  );
 
   const manualReviewChanges = applicableChanges.filter((c) => c.needsManualReview);
   const autoFixableChanges = applicableChanges.filter((c) => !c.needsManualReview);
@@ -119,7 +126,9 @@ export async function runReport(options: ReportOptions): Promise<ReportResult> {
     fromVersion,
     toVersion,
     stripeVersionInfo,
+    effectiveVersion,
     versionUnknown,
+    versionConflict,
     usedAi: Boolean(options.allowAi),
     autoFixableChanges,
     manualReviewChanges,
