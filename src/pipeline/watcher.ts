@@ -270,12 +270,18 @@ export function diffSpecs(
  * is marked needsManualReview=true and never auto-fixed.
  */
 const VERIFIED_DIRECT_RENAMES = new Set<string>([
-  'account_balance->balance',
-  'date->created',
+  'POST:/v1/customers:account_balance->balance',
+  'SCHEMA:#/components/schemas/Customer:account_balance->balance',
+  'SCHEMA:#/components/schemas/Invoice:date->created',
 ]);
 
-function isVerifiedDirectRename(oldField: string, newField: string): boolean {
-  return VERIFIED_DIRECT_RENAMES.has(`${oldField}->${newField}`);
+function isVerifiedDirectRename(
+  method: string,
+  path: string,
+  oldField: string,
+  newField: string
+): boolean {
+  return VERIFIED_DIRECT_RENAMES.has(`${method}:${path}:${oldField}->${newField}`);
 }
 
 const MAX_NESTED_DEPTH = 5;
@@ -304,7 +310,7 @@ function comparePropertyMaps(opts: {
         const newField = prefix ? `${prefix}.${possibleRename}` : possibleRename;
         const oldType = describeSchemaType(oldProp, oldSpec);
         const newType = describeSchemaType(newProps[possibleRename], newSpec);
-        const verifiedDirect = isVerifiedDirectRename(propName, possibleRename);
+        const verifiedDirect = isVerifiedDirectRename(method, path, fullField, newField);
         const unclear = !verifiedDirect || oldType === 'unknown' || newType === 'unknown';
         changes.push({
           type: 'field-renamed',

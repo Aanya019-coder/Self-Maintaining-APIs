@@ -169,4 +169,49 @@ describe('watcher pipeline stage', () => {
     assert.equal(changes[0].newValue, 'allowed_payment_method_types');
     assert.equal(changes[0].needsManualReview, true);
   });
+
+  it('scopes VERIFIED_DIRECT_RENAMES to exact schema/endpoint (Invoice.date ok, Other.date needsManualReview)', () => {
+    const oldSpec = {
+      components: {
+        schemas: {
+          Invoice: {
+            properties: {
+              date: { type: 'integer', description: 'Invoice date timestamp' },
+            },
+          },
+          Report: {
+            properties: {
+              date: { type: 'integer', description: 'Report date timestamp' },
+            },
+          },
+        },
+      },
+    };
+    const newSpec = {
+      components: {
+        schemas: {
+          Invoice: {
+            properties: {
+              created: { type: 'integer', description: 'Created timestamp (replaced date)' },
+            },
+          },
+          Report: {
+            properties: {
+              created: { type: 'integer', description: 'Created timestamp (replaced date)' },
+            },
+          },
+        },
+      },
+    };
+
+    const changes = diffSpecs(oldSpec, newSpec);
+    const invoiceChange = changes.find(c => c.path === '#/components/schemas/Invoice');
+    const reportChange = changes.find(c => c.path === '#/components/schemas/Report');
+
+    assert.ok(invoiceChange);
+    assert.equal(invoiceChange.needsManualReview, false);
+
+    assert.ok(reportChange);
+    assert.equal(reportChange.needsManualReview, true);
+  });
 });
