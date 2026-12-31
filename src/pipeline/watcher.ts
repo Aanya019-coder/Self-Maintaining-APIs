@@ -168,7 +168,7 @@ function storeSnapshot(hash: string, version: string, sourceUrl: string): number
  * This is a purpose-built differ for the Stripe-specific breaking changes we track,
  * not a general-purpose OpenAPI diff engine.
  */
-function diffSpecs(
+export function diffSpecs(
   oldSpec: Record<string, unknown>,
   newSpec: Record<string, unknown>
 ): BreakingChange[] {

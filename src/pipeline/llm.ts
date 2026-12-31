@@ -22,7 +22,7 @@ export function createQwenClient(): LlmClient {
         body: JSON.stringify({
           model: config.qwenModel,
           messages: [{ role: 'user', content: prompt }],
-          temperature: 0.1,
+          temperature: 0,
         }),
         signal: AbortSignal.timeout(180_000),
       });

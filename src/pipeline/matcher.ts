@@ -150,8 +150,7 @@ ${filesContext}
 For each truly affected location, respond with a JSON array. Each element must have:
 - "file": the relative file path
 - "startLine": first affected line number
-- "endLine": last affected line number  
-- "codeSnippet": the exact affected code (copy from the lines above)
+- "endLine": last affected line number
 - "confidence": "high" if it directly uses the changed field/API, "medium" if it references it indirectly, "low" if uncertain
 - "reason": one sentence explaining why this code is affected
 
@@ -164,29 +163,100 @@ RULES:
 Respond with ONLY a valid JSON array, no markdown, no explanation.`;
 
   const text = (await llm.generateText(prompt)).trim();
+  console.log('[matcher] Raw LLM response:\n' + text);
 
-  // Strip markdown code fences if the model wraps the response
-  const jsonText = text.replace(/^```(?:json)?\n?/, '').replace(/\n?```$/, '');
-
-  try {
-    const locations = JSON.parse(jsonText) as AffectedLocation[];
-    return locations.filter(loc =>
-      loc.file && loc.startLine > 0 && loc.confidence && !isTestFile(loc.file)
-    );
-  } catch {
-    console.error('Failed to parse LLM response as JSON. Raw output:', text.slice(0, 500));
-    // Fallback: convert static grep results to locations without LLM refinement
-    return candidates
-      .filter(c => !isTestFile(c.relativePath))
-      .flatMap(c =>
-        c.matchedLines.map(m => ({
-          file: c.relativePath,
-          startLine: m.line,
-          endLine: m.line,
-          codeSnippet: m.text,
-          confidence: 'medium' as const,
-          reason: `Contains reference to: ${c.matchedTerms.join(', ')}`,
-        }))
-      );
+  const parsed = parseMatcherJsonResponse(text);
+  if (parsed !== null) {
+    // Populate codeSnippet deterministically from the source file lines
+    const byFile = new Map(candidates.map((c) => [c.relativePath, c.content.split('\n')]));
+    return parsed.map((loc) => {
+      if (loc.codeSnippet) return loc;
+      const lines = byFile.get(loc.file) ?? [];
+      const snippet = lines.slice(Math.max(0, loc.startLine - 1), loc.endLine || loc.startLine).join('\n');
+      return { ...loc, codeSnippet: snippet };
+    });
   }
+
+  console.error('[matcher] Failed to parse LLM response as JSON; falling back to static grep.');
+  // Fallback: convert static grep results to locations without LLM refinement
+  return candidates
+    .filter(c => !isTestFile(c.relativePath))
+    .flatMap(c =>
+      c.matchedLines.map(m => ({
+        file: c.relativePath,
+        startLine: m.line,
+        endLine: m.line,
+        codeSnippet: m.text,
+        confidence: 'medium' as const,
+        reason: `Contains reference to: ${c.matchedTerms.join(', ')}`,
+      }))
+    );
+}
+
+/**
+ * Safely extracts and parses a JSON array of AffectedLocation from an LLM response,
+ * handling markdown code fences and surrounding prose.
+ */
+export function parseMatcherJsonResponse(raw: string): AffectedLocation[] | null {
+  const trimmed = raw.trim();
+
+  // Try extracting content inside a markdown code fence first
+  const fenceMatch = trimmed.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/i);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+
+  const tryParseArray = (input: string): AffectedLocation[] | null => {
+    try {
+      const parsed: unknown = JSON.parse(input);
+      if (!Array.isArray(parsed)) return null;
+      return parsed.filter(
+        (loc): loc is AffectedLocation =>
+          Boolean(loc) &&
+          typeof loc === 'object' &&
+          typeof (loc as AffectedLocation).file === 'string' &&
+          typeof (loc as AffectedLocation).startLine === 'number' &&
+          (loc as AffectedLocation).startLine > 0 &&
+          typeof (loc as AffectedLocation).confidence === 'string' &&
+          !isTestFile((loc as AffectedLocation).file)
+      );
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = tryParseArray(candidate);
+  if (direct !== null) return direct;
+
+  // Extract balanced [...] JSON array if prose precedes or follows it
+  const start = candidate.indexOf('[');
+  if (start === -1) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < candidate.length; i++) {
+    const ch = candidate[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (!inString) {
+      if (ch === '[') depth++;
+      else if (ch === ']') {
+        depth--;
+        if (depth === 0) {
+          return tryParseArray(candidate.slice(start, i + 1));
+        }
+      }
+    }
+  }
+
+  return null;
 }
