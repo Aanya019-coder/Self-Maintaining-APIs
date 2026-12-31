@@ -24,7 +24,7 @@ export function createQwenClient(): LlmClient {
           messages: [{ role: 'user', content: prompt }],
           temperature: 0.1,
         }),
-        signal: AbortSignal.timeout(60_000),
+        signal: AbortSignal.timeout(180_000),
       });
 
       if (!response.ok) {
