@@ -264,6 +264,20 @@ export function diffSpecs(
   return deduplicateChanges(changes);
 }
 
+/**
+ * Curated allowlist of Stripe renames verified against official docs as direct
+ * 1:1 replacements with identical behavior. Any rename inferred only from specs
+ * is marked needsManualReview=true and never auto-fixed.
+ */
+const VERIFIED_DIRECT_RENAMES = new Set<string>([
+  'account_balance->balance',
+  'date->created',
+]);
+
+function isVerifiedDirectRename(oldField: string, newField: string): boolean {
+  return VERIFIED_DIRECT_RENAMES.has(`${oldField}->${newField}`);
+}
+
 const MAX_NESTED_DEPTH = 5;
 
 function comparePropertyMaps(opts: {
@@ -290,7 +304,8 @@ function comparePropertyMaps(opts: {
         const newField = prefix ? `${prefix}.${possibleRename}` : possibleRename;
         const oldType = describeSchemaType(oldProp, oldSpec);
         const newType = describeSchemaType(newProps[possibleRename], newSpec);
-        const unclear = oldType === 'unknown' || newType === 'unknown';
+        const verifiedDirect = isVerifiedDirectRename(propName, possibleRename);
+        const unclear = !verifiedDirect || oldType === 'unknown' || newType === 'unknown';
         changes.push({
           type: 'field-renamed',
           path,

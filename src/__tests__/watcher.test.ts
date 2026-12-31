@@ -121,4 +121,52 @@ describe('watcher pipeline stage', () => {
     assert.equal(mysteryChange.oldValue, 'unknown');
     assert.equal(mysteryChange.newValue, 'string');
   });
+
+  it('marks spec-inferred renames like payment_method_types -> allowed_payment_method_types as needsManualReview', () => {
+    const oldSpec = {
+      paths: {
+        '/v1/checkout/sessions': {
+          post: {
+            requestBody: {
+              content: {
+                'application/x-www-form-urlencoded': {
+                  schema: {
+                    properties: {
+                      payment_method_types: { type: 'array', description: 'Payment method types' },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+    const newSpec = {
+      paths: {
+        '/v1/checkout/sessions': {
+          post: {
+            requestBody: {
+              content: {
+                'application/x-www-form-urlencoded': {
+                  schema: {
+                    properties: {
+                      allowed_payment_method_types: { type: 'array', description: 'Allowed payment method types' },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+
+    const changes = diffSpecs(oldSpec, newSpec);
+    assert.equal(changes.length, 1);
+    assert.equal(changes[0].type, 'field-renamed');
+    assert.equal(changes[0].oldValue, 'payment_method_types');
+    assert.equal(changes[0].newValue, 'allowed_payment_method_types');
+    assert.equal(changes[0].needsManualReview, true);
+  });
 });
