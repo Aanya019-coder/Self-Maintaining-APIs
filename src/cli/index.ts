@@ -195,6 +195,7 @@ program
 
     console.log('\n' + styleText('bold', '📋 PatchPilot Read-Only Report'));
     console.log(`  Spec versions:     ${report.fromVersion} → ${report.toVersion}`);
+    console.log(`  Searched:          ${report.searchedFilesCount} source file(s) for ${report.searchedChangesCount} applicable change(s)`);
     console.log(`  AI refinement:     ${report.usedAi ? 'enabled (--allow-ai)' : 'disabled (static grep only; pass --allow-ai to refine)'}`);
     if (report.versionConflict) {
       console.log(styleText('yellow', `  Stripe API ver:    CONFLICT (detected ${report.versionConflict.detected} vs provided ${report.versionConflict.provided}; no changes skipped)`));
@@ -204,26 +205,31 @@ program
       console.log(`  Stripe API ver:    ${report.effectiveVersion} (SDK: ${report.stripeVersionInfo.sdkVersion ?? 'unknown'})`);
     }
 
-    console.log(`\n  Affected source files (${report.affectedFiles.length}):`);
-    if (report.affectedFiles.length === 0) {
+    console.log(`\n  Found in your code (${report.foundInCode.length} change(s) across ${report.affectedFiles.length} file(s)):`);
+    if (report.foundInCode.length === 0) {
       console.log('    (none)');
     } else {
-      for (const file of report.affectedFiles) {
-        const locs = report.affectedLocations.filter((l) => l.file === file);
-        const lines = locs.map((l) => `${l.startLine} [not checked]`).join(', ');
-        console.log(`    • ${file} (line(s): ${lines})`);
+      for (const item of report.foundInCode) {
+        const tag = item.change.needsManualReview ? styleText('yellow', ' [needs manual review]') : '';
+        console.log(`    • [${item.change.type}] ${item.change.description}${tag}`);
+        for (const loc of item.locations) {
+          console.log(`      - ${loc.file}:${loc.startLine} [not checked]: ${loc.codeSnippet.trim()}`);
+        }
       }
     }
-    console.log('  Note: Read-only report does not run tests; running a line in tests does not prove it is correct.');
 
-    console.log(`\n  Needs manual review (${report.manualReviewChanges.length}):`);
-    if (report.manualReviewChanges.length === 0) {
+    console.log(`\n  No match found: ${report.noMatchFound.length} change(s) (collapsed; absence of a static match does not mean the repo is safe)`);
+
+    console.log(`\n  Could not be searched (${report.couldNotBeSearched.length}):`);
+    if (report.couldNotBeSearched.length === 0) {
       console.log('    (none)');
     } else {
-      for (const c of report.manualReviewChanges) {
-        console.log(`    • [${c.type}] ${c.description}`);
+      for (const item of report.couldNotBeSearched) {
+        console.log(`    • [${item.change.type}] ${item.change.description} — ${item.reason}`);
       }
     }
+
+    console.log('\n  Note: Read-only report does not run tests; running a line in tests does not prove it is correct.');
 
     console.log('\n  Not inspected by spec diff:');
     for (const item of report.uninspected) {

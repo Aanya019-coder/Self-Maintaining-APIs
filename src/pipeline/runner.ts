@@ -7,7 +7,7 @@ import { getDb } from '../db/schema.js';
 import { watchForChanges } from './watcher.js';
 import { detectStripeVersion, filterChangesForRepo, isValidStripeApiVersion } from './version.js';
 import { getInstallationToken } from './github-auth.js';
-import { matchAffectedCode } from './matcher.js';
+import { buildSearchTerms, matchAffectedCode } from './matcher.js';
 import { generateFixes } from './fixer.js';
 import { verifyPatches } from './verifier.js';
 import { openPullRequest } from './notifier.js';
@@ -146,29 +146,9 @@ export async function runPipeline(options: RunOptions): Promise<PipelineResult> 
       console.log(`📝 Needs manual review (not auto-fixed): ${m.description}`);
     }
 
-    if (autoFixableChanges.length === 0) {
-      updateRun({ status: 'completed', files_matched: 0, finished_at: new Date().toISOString() });
-      console.log('ℹ️  All applicable changes require manual review; skipping auto-fix.');
-      return {
-        runId,
-        changes: applicableChanges,
-        manualReviewChanges,
-        locations: [],
-        patches: [],
-        testsPassed: true,
-        verificationStatus: 'verified',
-        isDraft: false,
-        stripeVersionInfo,
-        versionUnknown,
-        versionConflict,
-        prUrl: null,
-        error: null,
-      };
-    }
-
-    // Stage 2: Match affected code (auto-fixable changes only)
+    // Stage 2: Match affected code across ALL applicable changes (including manual-review items)
     console.log('📂 Stage 2: Scanning repo for affected code...');
-    const locations = await matchAffectedCode(repoPath, autoFixableChanges, { allowAi });
+    const locations = await matchAffectedCode(repoPath, applicableChanges, { allowAi });
 
     if (locations.length === 0) {
       updateRun({ status: 'completed', files_matched: 0, finished_at: new Date().toISOString() });
@@ -192,9 +172,37 @@ export async function runPipeline(options: RunOptions): Promise<PipelineResult> 
     console.log(`📍 Found ${locations.length} affected location(s)`);
     updateRun({ files_matched: locations.length });
 
+    // Only auto-fixable changes and their matching locations are passed to Stage 3 (never manual-review items)
+    const autoFixTerms = buildSearchTerms(autoFixableChanges);
+    const autoFixableLocations = autoFixableChanges.length === 0
+      ? []
+      : locations.filter((loc) =>
+          autoFixTerms.some((term) => loc.codeSnippet.includes(term) || loc.reason.includes(term))
+        );
+
+    if (autoFixableChanges.length === 0 || autoFixableLocations.length === 0) {
+      updateRun({ status: 'completed', finished_at: new Date().toISOString() });
+      console.log('ℹ️  Only manual-review changes matched in repo; skipping auto-fix.');
+      return {
+        runId,
+        changes: applicableChanges,
+        manualReviewChanges,
+        locations,
+        patches: [],
+        testsPassed: true,
+        verificationStatus: 'verified',
+        isDraft: false,
+        stripeVersionInfo,
+        versionUnknown,
+        versionConflict,
+        prUrl: null,
+        error: null,
+      };
+    }
+
     // Stage 3: Generate fixes (auto-fixable changes only)
     console.log('🛠  Stage 3: Generating code fixes...');
-    const patches = await generateFixes(repoPath, autoFixableChanges, locations, { allowAi });
+    const patches = await generateFixes(repoPath, autoFixableChanges, autoFixableLocations, { allowAi });
 
     if (patches.length === 0) {
       updateRun({ status: 'failed', error_message: 'Fix generation produced no patches', finished_at: new Date().toISOString() });

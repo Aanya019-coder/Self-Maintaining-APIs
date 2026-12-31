@@ -305,21 +305,23 @@ describe('verifier pipeline stage (containerized)', () => {
       ['src/app.js', 'const a = 0;\nconst b = 0;\nconst c = 0;\nconst removedLine = 99;\n'],
     ]);
 
-    // With Phase 1 + Phase 2 coverage data
+    // With Phase 1 (failed) + Phase 2 (passed) coverage data
     const statuses = buildChangedLineStatuses(
       patches,
       originalContents,
       new Map([['src/app.js', new Set([1])]]),
-      new Map([['src/app.js', new Set([1, 2])]])
+      false,
+      new Map([['src/app.js', new Set([1, 2])]]),
+      true
     );
 
-    assert.equal(statuses.find((s) => s.line === 1 && s.kind === 'changed')?.status, 'run by original tests');
-    assert.equal(statuses.find((s) => s.line === 2 && s.kind === 'changed')?.status, 'run only by AI-updated tests');
+    assert.equal(statuses.find((s) => s.line === 1 && s.kind === 'changed')?.status, 'executed by original tests (failed)');
+    assert.equal(statuses.find((s) => s.line === 2 && s.kind === 'changed')?.status, 'executed only by AI-updated tests (passed)');
     assert.equal(statuses.find((s) => s.line === 3 && s.kind === 'changed')?.status, 'not run');
     assert.equal(statuses.find((s) => s.kind === 'removed')?.status, 'not checked');
 
     // Without coverage data, every line must be 'not checked'
-    const noCovStatuses = buildChangedLineStatuses(patches, originalContents, null, null);
+    const noCovStatuses = buildChangedLineStatuses(patches, originalContents, null, false, null, null);
     assert.ok(noCovStatuses.every((s) => s.status === 'not checked'));
   });
 });

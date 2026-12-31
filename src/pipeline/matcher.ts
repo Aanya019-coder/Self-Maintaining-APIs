@@ -49,16 +49,38 @@ interface GrepCandidate {
   matchedLines: { line: number; text: string }[];
 }
 
+function toCamelCase(snake: string): string {
+  return snake.replace(/_([a-z0-9])/g, (_, ch: string) => ch.toUpperCase());
+}
+
 export function buildSearchTerms(changes: BreakingChange[]): string[] {
   const terms = new Set<string>();
+  const addTerm = (raw: string) => {
+    if (!raw || raw.length <= 2) return;
+    terms.add(raw);
+    const camel = toCamelCase(raw);
+    if (camel.length > 2) terms.add(camel);
+  };
+
   for (const change of changes) {
-    terms.add(change.field);
+    addTerm(change.field);
+    // Also extract leaf name for nested dot-paths like "filters.countries" or "country_options.at.igic"
+    if (change.field.includes('.')) {
+      const leaf = change.field.split('.').pop() ?? '';
+      addTerm(leaf);
+    }
     if (change.oldValue && change.oldValue !== 'existed' && change.oldValue !== 'active') {
-      terms.add(change.oldValue);
+      addTerm(change.oldValue);
+      if (change.oldValue.includes('.')) {
+        const leaf = change.oldValue.split('.').pop() ?? '';
+        addTerm(leaf);
+      }
     }
     // Extract endpoint path segments for grep (e.g., "charges" from "/v1/charges")
-    const pathSegments = change.path.split('/').filter(s => s && s !== 'v1' && !s.startsWith('#'));
-    pathSegments.forEach(s => terms.add(s));
+    const pathSegments = change.path
+      .split('/')
+      .filter(s => s && s !== 'v1' && !s.startsWith('#') && !s.startsWith('{'));
+    pathSegments.forEach(s => addTerm(s));
   }
   return [...terms].filter(t => t.length > 2); // Skip very short terms that would false-positive
 }

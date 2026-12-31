@@ -64,6 +64,8 @@ export async function verifyPatches(
       sourcePatches,
       originalRes.originalContents,
       originalRes.executedLines,
+      true,
+      null,
       null
     );
     return {
@@ -87,6 +89,8 @@ export async function verifyPatches(
       sourcePatches,
       originalRes.originalContents,
       originalRes.executedLines,
+      false,
+      null,
       null
     );
     return {
@@ -115,7 +119,9 @@ export async function verifyPatches(
     sourcePatches,
     originalRes.originalContents,
     originalRes.executedLines,
-    updatedRes.executedLines
+    false,
+    updatedRes.executedLines,
+    updatedRes.passed
   );
 
   if (updatedRes.passed) {
@@ -529,7 +535,9 @@ export function buildChangedLineStatuses(
   sourcePatches: FilePatch[],
   originalContents: Map<string, string>,
   phase1Executed: Map<string, Set<number>> | null,
-  phase2Executed: Map<string, Set<number>> | null
+  phase1Passed: boolean,
+  phase2Executed: Map<string, Set<number>> | null,
+  phase2Passed: boolean | null
 ): ChangedLineStatus[] {
   const results: ChangedLineStatus[] = [];
 
@@ -548,9 +556,13 @@ export function buildChangedLineStatuses(
       if (!hasCoverageData) {
         status = 'not checked';
       } else if (p1Set?.has(lineNum)) {
-        status = 'run by original tests';
+        status = phase1Passed
+          ? 'executed by original tests (passed)'
+          : 'executed by original tests (failed)';
       } else if (p2Set?.has(lineNum)) {
-        status = 'run only by AI-updated tests';
+        status = phase2Passed
+          ? 'executed only by AI-updated tests (passed)'
+          : 'executed only by AI-updated tests (failed)';
       } else {
         status = 'not run';
       }

@@ -48,8 +48,10 @@ export interface VersionConflict {
 }
 
 export type LineCoverageStatus =
-  | 'run by original tests'
-  | 'run only by AI-updated tests'
+  | 'executed by original tests (passed)'
+  | 'executed by original tests (failed)'
+  | 'executed only by AI-updated tests (passed)'
+  | 'executed only by AI-updated tests (failed)'
   | 'not run'
   | 'not checked';
 
