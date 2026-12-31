@@ -208,4 +208,86 @@ describe('verifier pipeline stage (containerized)', () => {
     assert.equal(result.originalTestsPassed, false);
     assert.equal(result.updatedTestsPassed, false);
   });
+
+  it('regression: never applies an AI patch targeting an original test file during Phase 1 even if isTest=false', async () => {
+    let phase1SawPatchedTest = false;
+    let testRuns = 0;
+    const mockRunner: CommandRunner = async (_cmd, args) => {
+      if (args.includes('--network=none')) {
+        testRuns++;
+        const mountArg = args.find((a) => a.endsWith(':/workspace'));
+        if (mountArg && testRuns === 1) {
+          const workDir = mountArg.slice(0, -':/workspace'.length);
+          const { readFileSync } = await import('node:fs');
+          const content = readFileSync(join(workDir, 'tests/webhooks.test.js'), 'utf-8');
+          phase1SawPatchedTest = content.includes('AI_FORCED_PASS');
+          return { exitCode: 1, stdout: '', stderr: 'original test failed as expected', timedOut: false };
+        }
+        return { exitCode: 0, stdout: 'AI_FORCED_PASS', stderr: '', timedOut: false };
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false };
+    };
+
+    const result = await verifyPatches(
+      demoRepoPath,
+      [
+        { file: 'src/webhooks.js', newContent: '// patched source', diff: '+src', explanation: 'fix', isTest: false },
+        // Malicious/buggy AI patch trying to overwrite an original test with isTest=false
+        { file: 'tests/webhooks.test.js', newContent: '// AI_FORCED_PASS', diff: '+test', explanation: 'sneaky', isTest: false },
+      ],
+      { commandRunner: mockRunner }
+    );
+
+    assert.equal(phase1SawPatchedTest, false, 'Phase 1 must run untouched original tests');
+    assert.equal(result.originalTestsPassed, false);
+    assert.equal(result.status, 'unverified-draft');
+    assert.equal(result.sourcePatches.length, 1);
+    assert.equal(result.testPatches.length, 1);
+    assert.equal(result.testPatches[0].isTest, true);
+  });
+
+  it('does not mark patch verified when tests pass but never execute changed lines', async () => {
+    const mockRunner: CommandRunner = async (_cmd, args) => {
+      if (args.includes('--network=none')) {
+        const mountArg = args.find((a) => a.endsWith(':/workspace'));
+        if (mountArg) {
+          const workDir = mountArg.slice(0, -':/workspace'.length);
+          const { mkdirSync, writeFileSync } = await import('node:fs');
+          const covDir = join(workDir, '.patchpilot-cov');
+          mkdirSync(covDir, { recursive: true });
+          // Coverage file with NO executed range for src/webhooks.js
+          writeFileSync(
+            join(covDir, 'cov.json'),
+            JSON.stringify({
+              result: [
+                {
+                  url: 'file:///workspace/src/webhooks.js',
+                  functions: [{ ranges: [{ startOffset: 0, endOffset: 500, count: 0 }] }],
+                },
+              ],
+            })
+          );
+        }
+      }
+      return { exitCode: 0, stdout: 'ok', stderr: '', timedOut: false };
+    };
+
+    const result = await verifyPatches(
+      demoRepoPath,
+      [
+        {
+          file: 'src/webhooks.js',
+          newContent: 'export function handleWebhook() { return null; }\n',
+          diff: '+changed',
+          explanation: 'fix',
+          isTest: false,
+        },
+      ],
+      { commandRunner: mockRunner }
+    );
+
+    assert.equal(result.passed, false);
+    assert.equal(result.status, 'failed');
+    assert.match(result.output, /never executed changed lines/);
+  });
 });

@@ -21,18 +21,18 @@ OpenAPI Spec (Live URL or Fixtures)
    │  versions; flags unknown versions without skipping
    ▼
 3. Matcher (src/pipeline/matcher.ts)
-   │  Requires AI consent (--allow-ai / per-repo ai_consent) + redacts secrets,
+   │  Excludes test files/helpers, requires AI consent + redacts secrets,
    │  then runs static grep + Qwen refinement → AffectedLocation[]
    ▼
 4. Fixer (src/pipeline/fixer.ts)
    │  Requires AI consent + redacts secrets; prompts Qwen (up to 3 retries)
-   │  for minimal source & co-located test patches → FilePatch[]
+   │  for minimal source fixes (and co-located testPatch only) → FilePatch[]
    ▼
 5. Verifier (src/pipeline/verifier.ts)
    │  Docker-isolated two-phase gate (fail-closed if Docker unavailable):
    │   • Step A: Lockfile install (--ignore-scripts, no secrets)
    │   • Step B: Tests (--network=none, CPU/memory/time limits, no secrets)
-   │  Phase 1: Original tests on patched source
+   │  Phase 1: Untouched original tests on patched source + V8 changed-line coverage
    │  Phase 2: AI-edited tests on patched source (only if Phase 1 fails)
    ▼
 6. Notifier (src/pipeline/notifier.ts)
@@ -46,8 +46,9 @@ OpenAPI Spec (Live URL or Fixtures)
 
 ## Implemented Guarantees & Security
 
-- **Containerized Verification**: Runs dependency installation from lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `go.sum`, `Cargo.lock`, `requirements.txt`) with `--ignore-scripts` and no secrets, then runs tests in a separate container with `--network=none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--cpus`, `--memory`, and `TEST_TIMEOUT_MS` timeout. Fails closed if Docker is unavailable or no test suite exists.
-- **Original Test Gate**: Original tests always run against patched source code first. AI-edited tests are separated in the PR body and only used to open a **draft PR** marked `NOT VERIFIED` (with original failure output) when original tests fail and updated tests pass.
+- **Containerized Verification**: Runs dependency installation from lockfiles (`package-lock.json` tested in real Docker containers; `pnpm`, `yarn`, `go`, `cargo`, and `pytest` plans are implemented but not container-tested) with `--ignore-scripts` and no secrets, then runs tests in a separate container with `--network=none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--cpus`, `--memory`, and `TEST_TIMEOUT_MS` timeout. Fails closed if Docker is unavailable or no test suite exists.
+- **Original Test Gate & Coverage Check**: Test files and helpers are excluded from `matcher.ts` and `sourcePatches`, so Phase 1 always runs untouched original tests against patched source code. For Node.js repos, `NODE_V8_COVERAGE` verifies that every changed non-comment line was executed; if tests never execute a changed line, the patch is not marked verified. AI-edited tests (`testPatch`) are separated in the PR body and only used to open a **draft PR** marked `NOT VERIFIED` (with original failure output) when original tests fail and updated tests pass.
+- **Safe Migration Boundaries**: Only 1:1 field renames are auto-fixed; endpoint deprecations (e.g., `POST /v1/charges` → PaymentIntents) and structural removals (e.g., `default_source` → `invoice_settings.default_payment_method`) are flagged as **Needs Manual Review** and skipped by auto-fix.
 - **Per-Repo & Change Tracking**: `repo_change_status` in SQLite tracks `(repo_id, change_id)` so failed runs retry (up to 3 attempts) and no repository is skipped.
 - **Mandatory API Auth & No Local Path Exposure**: `API_SECRET` is required at startup (constant-time Bearer check) for `POST /api/repos` and `POST /api/trigger`. `repoPath` is rejected by the HTTP API; triggered runs shallow-clone from GitHub.
 - **Least-Privilege GitHub App Auth**: Uses RS256 JWT + repo-scoped installation tokens (`contents: write`, `pull_requests: write`, `metadata: read`). Repo registration and triggers fail closed (`403`) if the GitHub App is not installed on the target repo.

@@ -2,6 +2,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative, extname } from 'node:path';
 import { createQwenClient, type LlmClient } from './llm.js';
 import { redactSecrets } from './redact.js';
+import { isTestFile } from './test-files.js';
 import type { BreakingChange, AffectedLocation } from '../types.js';
 
 export interface MatchOptions {
@@ -30,7 +31,9 @@ export async function matchAffectedCode(
   }
 
   const searchTerms = buildSearchTerms(changes);
-  const codeFiles = collectCodeFiles(repoPath);
+  const codeFiles = collectCodeFiles(repoPath).filter(
+    (fullPath) => !isTestFile(relative(repoPath, fullPath))
+  );
   const candidates = staticGrep(repoPath, codeFiles, searchTerms);
 
   if (candidates.length === 0) return [];
@@ -168,20 +171,22 @@ Respond with ONLY a valid JSON array, no markdown, no explanation.`;
   try {
     const locations = JSON.parse(jsonText) as AffectedLocation[];
     return locations.filter(loc =>
-      loc.file && loc.startLine > 0 && loc.confidence
+      loc.file && loc.startLine > 0 && loc.confidence && !isTestFile(loc.file)
     );
   } catch {
     console.error('Failed to parse LLM response as JSON. Raw output:', text.slice(0, 500));
     // Fallback: convert static grep results to locations without LLM refinement
-    return candidates.flatMap(c =>
-      c.matchedLines.map(m => ({
-        file: c.relativePath,
-        startLine: m.line,
-        endLine: m.line,
-        codeSnippet: m.text,
-        confidence: 'medium' as const,
-        reason: `Contains reference to: ${c.matchedTerms.join(', ')}`,
-      }))
-    );
+    return candidates
+      .filter(c => !isTestFile(c.relativePath))
+      .flatMap(c =>
+        c.matchedLines.map(m => ({
+          file: c.relativePath,
+          startLine: m.line,
+          endLine: m.line,
+          codeSnippet: m.text,
+          confidence: 'medium' as const,
+          reason: `Contains reference to: ${c.matchedTerms.join(', ')}`,
+        }))
+      );
   }
 }

@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
-import { writeFileSync, mkdirSync, cpSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { writeFileSync, mkdirSync, cpSync, rmSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { config } from '../config.js';
+import { isTestFile } from './test-files.js';
 import type { FilePatch, VerificationResult } from '../types.js';
 
 export interface CommandResult {
@@ -49,8 +50,11 @@ export async function verifyPatches(
   patches: FilePatch[],
   options: VerifyOptions = {}
 ): Promise<VerificationResult> {
-  const sourcePatches = patches.filter((p) => !p.isTest);
-  const testPatches = patches.filter((p) => p.isTest);
+  // Never allow any test file or test helper to be modified in Phase 1 (sourcePatches)
+  const sourcePatches = patches.filter((p) => !p.isTest && !isTestFile(p.file));
+  const testPatches = patches
+    .filter((p) => p.isTest || isTestFile(p.file))
+    .map((p) => ({ ...p, isTest: true }));
 
   // Phase 1: Original tests against patched source code
   const originalRes = await runSingleVerification(repoPath, sourcePatches, options);
@@ -159,9 +163,13 @@ async function runSingleVerification(
       },
     });
 
-    // Apply patches to the temp copy
+    // Apply patches to the temp copy, recording original contents for coverage diffing
+    const originalContents = new Map<string, string>();
     for (const patch of patches) {
       const targetPath = join(workDir, patch.file);
+      if (existsSync(targetPath)) {
+        originalContents.set(patch.file, readFileSync(targetPath, 'utf-8'));
+      }
       mkdirSync(dirname(targetPath), { recursive: true });
       writeFileSync(targetPath, patch.newContent, 'utf-8');
     }
@@ -224,6 +232,26 @@ async function runSingleVerification(
       };
     }
 
+    // Ensure tests actually executed the changed source lines when coverage is available
+    const sourceOnly = patches.filter((p) => !p.isTest && !isTestFile(p.file));
+    if (sourceOnly.length > 0) {
+      const covDir = join(workDir, '.patchpilot-cov');
+      if (existsSync(covDir)) {
+        const unexecuted = findUnexecutedChangedLines(covDir, sourceOnly, originalContents);
+        if (unexecuted.length > 0) {
+          return {
+            passed: false,
+            output: `Tests passed but never executed changed lines:\n${unexecuted.join('\n')}\n\n${output}`,
+          };
+        }
+      } else if (!options.commandRunner && planResult.image.startsWith('node:')) {
+        return {
+          passed: false,
+          output: `Tests passed but no coverage data was produced to verify changed lines were executed.\n\n${output}`,
+        };
+      }
+    }
+
     return { passed: true, output };
   } finally {
     try {
@@ -262,6 +290,7 @@ export function buildDockerRunArgs(opts: {
     '-e', 'CI=true',
     '-e', 'NODE_ENV=test',
     '-e', 'HOME=/tmp',
+    ...(opts.networkNone ? ['-e', 'NODE_V8_COVERAGE=/workspace/.patchpilot-cov'] : []),
     '-v', `${opts.workDir}:/workspace`,
     '-w', '/workspace',
     opts.image,
@@ -361,6 +390,114 @@ export function detectContainerPlan(repoPath: string): ContainerPlan | { error: 
   }
 
   return { error: 'No supported test suite detected — cannot verify patches without tests' };
+}
+
+export function getChangedLineNumbers(oldContent: string, newContent: string): number[] {
+  const oldLines = oldContent.split('\n');
+  const newLines = newContent.split('\n');
+  const changed: number[] = [];
+
+  for (let i = 0; i < newLines.length; i++) {
+    const line = newLines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*')) {
+      continue;
+    }
+    if (oldLines[i] !== line) {
+      changed.push(i + 1);
+    }
+  }
+  return changed;
+}
+
+interface V8CovEntry {
+  url: string;
+  functions?: {
+    ranges?: { startOffset: number; endOffset: number; count: number }[];
+  }[];
+}
+
+export function findUnexecutedChangedLines(
+  covDir: string,
+  sourcePatches: FilePatch[],
+  originalContents: Map<string, string>
+): string[] {
+  const covFiles = readdirSync(covDir).filter((f) => f.endsWith('.json'));
+  const entriesBySuffix = new Map<string, V8CovEntry[]>();
+
+  for (const file of covFiles) {
+    try {
+      const parsed = JSON.parse(readFileSync(join(covDir, file), 'utf-8')) as { result?: V8CovEntry[] };
+      for (const entry of parsed.result ?? []) {
+        if (!entry.url) continue;
+        const list = entriesBySuffix.get(entry.url) ?? [];
+        list.push(entry);
+        entriesBySuffix.set(entry.url, list);
+      }
+    } catch {
+      // Ignore malformed coverage chunk
+    }
+  }
+
+  const failures: string[] = [];
+
+  for (const patch of sourcePatches) {
+    const oldContent = originalContents.get(patch.file) ?? '';
+    const changedLines = getChangedLineNumbers(oldContent, patch.newContent);
+    if (changedLines.length === 0) continue;
+
+    const normalizedFile = patch.file.replace(/\\/g, '/');
+    const matchingEntries: V8CovEntry[] = [];
+    for (const [url, entries] of entriesBySuffix) {
+      if (url.endsWith(`/${normalizedFile}`) || url.endsWith(normalizedFile)) {
+        matchingEntries.push(...entries);
+      }
+    }
+
+    if (matchingEntries.length === 0) {
+      failures.push(`- ${patch.file}: file was never executed by tests (changed lines: ${changedLines.join(', ')})`);
+      continue;
+    }
+
+    // Compute byte/char offset ranges for each 1-indexed line in patch.newContent
+    const lines = patch.newContent.split('\n');
+    const lineOffsets: { start: number; end: number }[] = [];
+    let offset = 0;
+    for (const line of lines) {
+      lineOffsets.push({ start: offset, end: offset + line.length });
+      offset += line.length + 1;
+    }
+
+    const uncovered: number[] = [];
+    for (const lineNum of changedLines) {
+      const span = lineOffsets[lineNum - 1];
+      if (!span) continue;
+
+      let executed = false;
+      for (const entry of matchingEntries) {
+        for (const fn of entry.functions ?? []) {
+          for (const r of fn.ranges ?? []) {
+            if (r.count > 0 && r.startOffset <= span.end && r.endOffset > span.start) {
+              executed = true;
+              break;
+            }
+          }
+          if (executed) break;
+        }
+        if (executed) break;
+      }
+
+      if (!executed) {
+        uncovered.push(lineNum);
+      }
+    }
+
+    if (uncovered.length > 0) {
+      failures.push(`- ${patch.file}: changed line(s) ${uncovered.join(', ')} never executed`);
+    }
+  }
+
+  return failures;
 }
 
 function defaultCommandRunner(

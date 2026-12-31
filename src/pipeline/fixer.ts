@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { createQwenClient, type LlmClient } from './llm.js';
 import { redactSecrets } from './redact.js';
+import { isTestFile } from './test-files.js';
 import type { BreakingChange, AffectedLocation, FilePatch } from '../types.js';
 
 const MAX_RETRIES = 3;
@@ -29,9 +30,10 @@ export async function generateFixes(
 
   const llm = options.llmClient ?? createQwenClient();
 
-  // Group locations by file so we fix each file once
+  // Group non-test locations by file so we fix each source file once
   const locationsByFile = new Map<string, AffectedLocation[]>();
   for (const loc of locations) {
+    if (isTestFile(loc.file)) continue;
     const existing = locationsByFile.get(loc.file) ?? [];
     existing.push(loc);
     locationsByFile.set(loc.file, existing);

@@ -38,7 +38,11 @@ export async function watchForChanges(useFixtures = false): Promise<SpecDiffResu
   }
 
   const rawChanges = diffSpecs(oldSpec.content, newSpec.content);
-  const changes = rawChanges.map((c) => ({ ...c, specVersion: newSpec.version }));
+  const changes = rawChanges.map((c) => ({
+    ...c,
+    specVersion: newSpec.version,
+    needsManualReview: c.type !== 'field-renamed',
+  }));
   const snapshotId = storeSnapshot(newSpec.hash, newSpec.version, config.stripeSpecUrl);
 
   // Persist each breaking change for audit trail

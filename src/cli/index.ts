@@ -154,7 +154,8 @@ program
     console.log('\n' + styleText('bold', '📊 Demo Results:'));
     console.log(`  Breaking changes:  ${result.changes.length}`);
     for (const c of result.changes) {
-      console.log(`    ${styleText('yellow', '•')} ${c.description}`);
+      const tag = c.needsManualReview ? styleText('yellow', ' [needs manual review]') : '';
+      console.log(`    ${styleText('yellow', '•')} ${c.description}${tag}`);
     }
     console.log(`  Affected files:    ${result.locations.length}`);
     console.log(`  Patches generated: ${result.patches.length}`);

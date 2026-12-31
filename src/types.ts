@@ -13,6 +13,7 @@ export interface BreakingChange {
   description: string;
   changelogUrl?: string;
   specVersion?: string;
+  needsManualReview?: boolean;
 }
 
 export interface StripeVersionInfo {
@@ -44,6 +45,7 @@ export type VerificationStatus = 'verified' | 'unverified-draft' | 'failed';
 export interface PipelineResult {
   runId: number;
   changes: BreakingChange[];
+  manualReviewChanges?: BreakingChange[];
   locations: AffectedLocation[];
   patches: FilePatch[];
   testsPassed: boolean;

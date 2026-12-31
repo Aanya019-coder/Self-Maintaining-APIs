@@ -18,7 +18,7 @@
                 "properties": {
                   "amount": { "type": "integer", "description": "Amount in cents" },
                   "currency": { "type": "string" },
-                  "payment_method": { "type": "string", "description": "ID of the PaymentMethod to use for this charge" },
+                  "source": { "type": "string", "description": "A payment source to be charged (legacy Charges API)" },
                   "description": { "type": "string" },
                   "customer": { "type": "string" }
                 },
@@ -51,7 +51,7 @@
                 "properties": {
                   "email": { "type": "string" },
                   "name": { "type": "string" },
-                  "payment_method": { "type": "string", "description": "Default payment method ID" },
+                  "source": { "type": "string", "description": "Default payment source (legacy)" },
                   "balance": { "type": "integer", "description": "Customer balance in cents (renamed from account_balance)" },
                   "description": { "type": "string" }
                 }
@@ -141,6 +141,15 @@
           "id": { "type": "string" },
           "amount": { "type": "integer" },
           "currency": { "type": "string" },
+          "source": {
+            "type": "object",
+            "description": "Legacy source object (present on Charges API objects)",
+            "properties": {
+              "id": { "type": "string" },
+              "brand": { "type": "string" },
+              "last4": { "type": "string" }
+            }
+          },
           "payment_method": {
             "type": "string",
             "description": "ID of the PaymentMethod used"
@@ -171,7 +180,13 @@
           "email": { "type": "string" },
           "name": { "type": "string" },
           "balance": { "type": "integer", "description": "Current balance in cents (renamed from account_balance)" },
-          "default_payment_method": { "type": "string", "description": "ID of the default PaymentMethod" },
+          "invoice_settings": {
+            "type": "object",
+            "description": "Default invoice settings for the customer",
+            "properties": {
+              "default_payment_method": { "type": "string", "description": "ID of the default PaymentMethod for invoices" }
+            }
+          },
           "created": { "type": "integer" }
         }
       },
