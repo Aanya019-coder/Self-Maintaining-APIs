@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { config } from '../config.js';
 import { getDb } from '../db/schema.js';
 import type { BreakingChange } from '../types.js';
@@ -9,6 +10,7 @@ interface SpecDiffResult {
   breakingChanges: BreakingChange[];
   specVersion: string;
   isNew: boolean;
+  snapshotId?: number;
 }
 
 /**
@@ -35,7 +37,8 @@ export async function watchForChanges(useFixtures = false): Promise<SpecDiffResu
     }
   }
 
-  const changes = diffSpecs(oldSpec.content, newSpec.content);
+  const rawChanges = diffSpecs(oldSpec.content, newSpec.content);
+  const changes = rawChanges.map((c) => ({ ...c, specVersion: newSpec.version }));
   const snapshotId = storeSnapshot(newSpec.hash, newSpec.version, config.stripeSpecUrl);
 
   // Persist each breaking change for audit trail
@@ -52,7 +55,7 @@ export async function watchForChanges(useFixtures = false): Promise<SpecDiffResu
     );
   }
 
-  return { breakingChanges: changes, specVersion: newSpec.version, isNew: true };
+  return { breakingChanges: changes, specVersion: newSpec.version, isNew: true, snapshotId };
 }
 
 interface ParsedSpec {
@@ -72,27 +75,67 @@ function loadFixtures(): { oldSpec: ParsedSpec; newSpec: ParsedSpec } {
 }
 
 async function fetchLiveSpecs(): Promise<{ oldSpec: ParsedSpec | null; newSpec: ParsedSpec }> {
-  const response = await fetch(config.stripeSpecUrl);
+  const response = await fetch(config.stripeSpecUrl, {
+    signal: AbortSignal.timeout(30_000),
+  });
   if (!response.ok) {
     throw new Error(`Failed to fetch Stripe spec: ${response.status} ${response.statusText}`);
   }
   const raw = await response.text();
   const newSpec = parseSpec(raw);
 
-  // Load the last-seen spec from DB
+  // Persist the fetched spec (gzipped) so future runs can diff against it
+  saveSpecToDisk(newSpec.hash, raw);
+
   const db = getDb();
+  const existing = db.prepare('SELECT id FROM spec_snapshots WHERE hash = ?').get(newSpec.hash);
+  if (existing) {
+    // Same spec hash already processed; return oldSpec=newSpec so watchForChanges exits early
+    return { oldSpec: newSpec, newSpec };
+  }
+
+  // Load the most recent previous snapshot from DB + disk
   const lastSnapshot = db.prepare(
-    'SELECT hash FROM spec_snapshots ORDER BY fetched_at DESC LIMIT 1'
+    'SELECT hash FROM spec_snapshots ORDER BY id DESC LIMIT 1'
   ).get() as { hash: string } | undefined;
 
   if (!lastSnapshot) {
     return { oldSpec: null, newSpec };
   }
 
-  // For live mode, we only have hashes — we diff structurally at fetch time
-  // The old spec isn't stored (too large), so we rely on fixture-based diffing for MVP
-  // In production this would use a spec storage backend
-  return { oldSpec: null, newSpec };
+  const oldRaw = loadSpecFromDisk(lastSnapshot.hash);
+  if (!oldRaw) {
+    return { oldSpec: null, newSpec };
+  }
+
+  return { oldSpec: parseSpec(oldRaw), newSpec };
+}
+
+function getSpecsDir(): string {
+  const dir = join(config.dataDir, 'specs');
+  if (!existsSync(dir)) {
+    mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
+function saveSpecToDisk(hash: string, raw: string): void {
+  const gzPath = join(getSpecsDir(), `${hash}.json.gz`);
+  if (!existsSync(gzPath)) {
+    writeFileSync(gzPath, gzipSync(Buffer.from(raw, 'utf-8')));
+  }
+}
+
+function loadSpecFromDisk(hash: string): string | null {
+  const gzPath = join(getSpecsDir(), `${hash}.json.gz`);
+  if (existsSync(gzPath)) {
+    return gunzipSync(readFileSync(gzPath)).toString('utf-8');
+  }
+  const jsonPath = join(getSpecsDir(), `${hash}.json`);
+  if (existsSync(jsonPath)) {
+    return readFileSync(jsonPath, 'utf-8');
+  }
+  return null;
 }
 
 function parseSpec(raw: string): ParsedSpec {
@@ -170,9 +213,9 @@ function diffSpecs(
         });
       }
 
-      // Compare request body properties
-      const oldProps = extractRequestProperties(oldOp);
-      const newProps = extractRequestProperties(newOperation);
+      // Compare request body properties (resolving $ref if present)
+      const oldProps = extractRequestProperties(oldOp, oldSpec);
+      const newProps = extractRequestProperties(newOperation, newSpec);
 
       for (const [propName, oldProp] of Object.entries(oldProps)) {
         if (!(propName in newProps)) {
@@ -262,14 +305,36 @@ function diffSpecs(
   return deduplicateChanges(changes);
 }
 
-function extractRequestProperties(operation: Record<string, unknown>): Record<string, Record<string, unknown>> {
+function resolveSchemaRef(
+  schema: Record<string, unknown> | undefined,
+  rootSpec: Record<string, unknown>
+): Record<string, unknown> | undefined {
+  if (!schema) return undefined;
+  const ref = schema.$ref;
+  if (typeof ref !== 'string' || !ref.startsWith('#/components/schemas/')) {
+    return schema;
+  }
+  const schemaName = ref.slice('#/components/schemas/'.length);
+  const schemas = (rootSpec.components as Record<string, unknown> | undefined)?.schemas as
+    | Record<string, Record<string, unknown>>
+    | undefined;
+  return schemas?.[schemaName] ?? schema;
+}
+
+function extractRequestProperties(
+  operation: Record<string, unknown>,
+  rootSpec: Record<string, unknown>
+): Record<string, Record<string, unknown>> {
   const requestBody = operation.requestBody as Record<string, unknown> | undefined;
   if (!requestBody) return {};
   const content = requestBody.content as Record<string, Record<string, unknown>> | undefined;
   if (!content) return {};
   const formData = content['application/x-www-form-urlencoded'] ?? content['application/json'];
   if (!formData) return {};
-  const schema = formData.schema as Record<string, unknown> | undefined;
+  const schema = resolveSchemaRef(
+    formData.schema as Record<string, unknown> | undefined,
+    rootSpec
+  );
   if (!schema) return {};
   return (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
 }

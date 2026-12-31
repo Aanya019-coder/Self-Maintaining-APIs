@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/*.test.js"
+    "test": "STRIPE_SECRET_KEY=sk_test_demo node --test tests/*.test.js"
   },
   "dependencies": {
     "stripe": "^17.0.0"

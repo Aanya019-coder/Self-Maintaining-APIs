@@ -1,15 +1,33 @@
-import Fastify from 'fastify';
+import { timingSafeEqual } from 'node:crypto';
+import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyStatic from '@fastify/static';
-import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import cron from 'node-cron';
+import { join } from 'node:path';
 import { config } from '../config.js';
 import { getDb } from '../db/schema.js';
-import { runPipeline } from '../pipeline/runner.js';
+import { watchForChanges } from '../pipeline/watcher.js';
+import { runPipeline, type RunOptions } from '../pipeline/runner.js';
+import { enqueueSnapshotChangesForAllRepos, processPendingRepoWork } from '../pipeline/tracker.js';
+import { verifyGitHubAppInstallation } from '../pipeline/github-auth.js';
+import type { PipelineResult } from '../types.js';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
+export interface ServerDeps {
+  runPipelineFn?: (options: RunOptions) => Promise<PipelineResult>;
+  verifyInstallationFn?: (owner: string, repo: string) => Promise<number>;
+}
 
-export async function startServer(port: number): Promise<void> {
-  const app = Fastify({ logger: true });
+function isAuthorized(authHeader: string | undefined): boolean {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
+  const token = authHeader.slice('Bearer '.length);
+  const expected = config.apiSecret;
+  if (token.length !== expected.length) return false;
+  return timingSafeEqual(Buffer.from(token), Buffer.from(expected));
+}
+
+export async function buildApp(deps: ServerDeps = {}): Promise<FastifyInstance> {
+  const runPipelineFn = deps.runPipelineFn ?? runPipeline;
+  const verifyInstallationFn = deps.verifyInstallationFn ?? verifyGitHubAppInstallation;
+  const app = Fastify({ logger: false });
 
   // Serve static landing page
   await app.register(fastifyStatic, {
@@ -62,41 +80,106 @@ export async function startServer(port: number): Promise<void> {
     return { repos };
   });
 
-  app.post('/api/trigger', async (request, reply) => {
-    // Bearer token gate — prevents anonymous pipeline triggers
-    if (config.apiSecret) {
-      const auth = request.headers.authorization;
-      if (!auth || auth !== `Bearer ${config.apiSecret}`) {
-        return reply.status(401).send({ error: 'Unauthorized' });
-      }
+  app.post('/api/repos', async (request, reply) => {
+    if (!isAuthorized(request.headers.authorization)) {
+      return reply.status(401).send({ error: 'Unauthorized' });
     }
 
     const body = request.body as {
-      repoPath: string;
-      owner: string;
-      repo: string;
-      branch?: string;
-      useFixtures?: boolean;
-    };
+      owner?: string;
+      name?: string;
+      defaultBranch?: string;
+      allowAi?: boolean;
+    } | null;
 
-    if (!body.repoPath || !body.owner || !body.repo) {
-      return reply.status(400).send({ error: 'Missing required fields: repoPath, owner, repo' });
+    if (!body?.owner || !body?.name) {
+      return reply.status(400).send({ error: 'Missing required fields: owner, name' });
+    }
+
+    try {
+      await verifyInstallationFn(body.owner, body.name);
+    } catch (err) {
+      return reply.status(403).send({
+        error: err instanceof Error ? err.message : `GitHub App is not installed on ${body.owner}/${body.name}`,
+      });
+    }
+
+    const aiConsent = body.allowAi === true ? 1 : 0;
+    const db = getDb();
+    const cloneUrl = `https://github.com/${body.owner}/${body.name}.git`;
+    db.prepare(`
+      INSERT INTO repos (owner, name, clone_url, default_branch, ai_consent)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(owner, name) DO UPDATE SET
+        default_branch = excluded.default_branch,
+        ai_consent = excluded.ai_consent
+    `).run(body.owner, body.name, cloneUrl, body.defaultBranch ?? 'main', aiConsent);
+
+    return {
+      owner: body.owner,
+      name: body.name,
+      defaultBranch: body.defaultBranch ?? 'main',
+      allowAi: aiConsent === 1,
+    };
+  });
+
+  app.post('/api/trigger', async (request, reply) => {
+    // Mandatory Bearer token gate — prevents anonymous pipeline triggers
+    if (!isAuthorized(request.headers.authorization)) {
+      return reply.status(401).send({ error: 'Unauthorized' });
+    }
+
+    const body = request.body as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object') {
+      return reply.status(400).send({ error: 'Invalid request body' });
+    }
+
+    if ('repoPath' in body) {
+      return reply.status(400).send({ error: 'repoPath is not accepted by the HTTP API' });
+    }
+
+    const owner = typeof body.owner === 'string' ? body.owner : '';
+    const repo = typeof body.repo === 'string' ? body.repo : '';
+    const branch = typeof body.branch === 'string' ? body.branch : undefined;
+    const useFixtures = typeof body.useFixtures === 'boolean' ? body.useFixtures : undefined;
+
+    if (!owner || !repo) {
+      return reply.status(400).send({ error: 'Missing required fields: owner, repo' });
+    }
+
+    try {
+      await verifyInstallationFn(owner, repo);
+    } catch (err) {
+      return reply.status(403).send({
+        error: err instanceof Error ? err.message : `GitHub App is not installed on ${owner}/${repo}`,
+      });
+    }
+
+    const db = getDb();
+    const repoRow = db
+      .prepare('SELECT ai_consent FROM repos WHERE owner = ? AND name = ?')
+      .get(owner, repo) as { ai_consent: number } | undefined;
+
+    if (!repoRow || repoRow.ai_consent !== 1) {
+      return reply.status(403).send({
+        error: `AI consent not granted for ${owner}/${repo}. Register the repo with allowAi: true first.`,
+      });
     }
 
     // Run pipeline asynchronously — return immediately with run ID
-    const db = getDb();
     const run = db.prepare(
       "INSERT INTO pipeline_runs (status, repo_url) VALUES ('queued', ?)"
-    ).run(`https://github.com/${body.owner}/${body.repo}`);
+    ).run(`https://github.com/${owner}/${repo}`);
     const runId = Number(run.lastInsertRowid);
 
-    // Fire and forget — client polls /api/runs for status
-    runPipeline({
-      repoPath: body.repoPath,
-      owner: body.owner,
-      repo: body.repo,
-      baseBranch: body.branch,
-      useFixtures: body.useFixtures,
+    // Fire and forget — client polls /api/runs for status (always clones from GitHub)
+    runPipelineFn({
+      owner,
+      repo,
+      baseBranch: branch,
+      useFixtures,
+      allowAi: true,
+      runId,
     }).catch(err => {
       console.error(`Pipeline run ${runId} failed:`, err);
     });
@@ -104,6 +187,44 @@ export async function startServer(port: number): Promise<void> {
     return { runId, status: 'queued' };
   });
 
+  return app;
+}
+
+export async function startServer(port: number): Promise<void> {
+  const app = await buildApp();
+
   await app.listen({ port, host: '0.0.0.0' });
   console.log(`🚀 PatchPilot server running at http://localhost:${port}`);
+
+  // Schedule periodic live Stripe spec polling
+  const interval = Math.max(1, config.pollIntervalMinutes);
+  const cronExpr = interval >= 60
+    ? `0 */${Math.max(1, Math.floor(interval / 60))} * * *`
+    : `*/${interval} * * * *`;
+
+  cron.schedule(cronExpr, async () => {
+    try {
+      console.log('⏰ Scheduled spec check starting...');
+      const db = getDb();
+      const watchResult = await watchForChanges(false);
+
+      if (watchResult.breakingChanges.length > 0 && watchResult.snapshotId !== undefined) {
+        enqueueSnapshotChangesForAllRepos(db, watchResult.snapshotId);
+      }
+
+      // Process all pending and retryable failed (repo, change) items so no repo is skipped
+      await processPendingRepoWork(db, (item) =>
+        runPipeline({
+          owner: item.owner,
+          repo: item.name,
+          baseBranch: item.defaultBranch,
+          useFixtures: false,
+          allowAi: item.aiConsent,
+          changes: item.changes,
+        })
+      );
+    } catch (err) {
+      console.error('Scheduled poll failed:', err instanceof Error ? err.message : err);
+    }
+  });
 }

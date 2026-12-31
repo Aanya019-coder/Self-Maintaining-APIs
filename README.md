@@ -1,104 +1,177 @@
 # ⚡ PatchPilot
 
-**Self-Maintaining APIs** — Detects API breaking changes and auto-generates verified PRs to fix your code.
+**Self-Maintaining APIs** — Detects Stripe API breaking changes and auto-generates verified PRs to fix your code.
 
-> Built for [YC Fall 2026 RFS: Self-Maintaining APIs](https://www.ycombinator.com/rfs)
+---
 
-## What It Does
+## How PatchPilot Works
 
-When Stripe (or any API vendor) ships a breaking change, PatchPilot:
+PatchPilot runs a multi-stage pipeline (`watch → version check → match → fix → verify → notify`) orchestrated by [`runPipeline`](src/pipeline/runner.ts) and tracked in SQLite (`data/state.db`):
 
-1. **Watches** the vendor's OpenAPI spec for diffs
-2. **Matches** your codebase for affected usages
-3. **Fixes** the code with a tightly scoped LLM prompt
-4. **Verifies** the fix against your existing test suite
-5. **Opens a PR** with a plain-English explanation
+```
+OpenAPI Spec (Live URL or Fixtures)
+   │
+   ▼
+1. Watcher (src/pipeline/watcher.ts)
+   │  Fetches spec, stores gzipped snapshot in data/specs/<hash>.json.gz,
+   │  diffs against previous snapshot → BreakingChange[]
+   ▼
+2. Version Check (src/pipeline/version.ts)
+   │  Detects Stripe SDK & pinned apiVersion; skips changes for older pinned
+   │  versions; flags unknown versions without skipping
+   ▼
+3. Matcher (src/pipeline/matcher.ts)
+   │  Requires AI consent (--allow-ai / per-repo ai_consent) + redacts secrets,
+   │  then runs static grep + Qwen refinement → AffectedLocation[]
+   ▼
+4. Fixer (src/pipeline/fixer.ts)
+   │  Requires AI consent + redacts secrets; prompts Qwen (up to 3 retries)
+   │  for minimal source & co-located test patches → FilePatch[]
+   ▼
+5. Verifier (src/pipeline/verifier.ts)
+   │  Docker-isolated two-phase gate (fail-closed if Docker unavailable):
+   │   • Step A: Lockfile install (--ignore-scripts, no secrets)
+   │   • Step B: Tests (--network=none, CPU/memory/time limits, no secrets)
+   │  Phase 1: Original tests on patched source
+   │  Phase 2: AI-edited tests on patched source (only if Phase 1 fails)
+   ▼
+6. Notifier (src/pipeline/notifier.ts)
+      GitHub App least-privilege PR (contents:write, pull_requests:write, metadata:read)
+      • Original tests pass → Normal PR
+      • Original tests fail & AI tests pass → Draft PR marked "NOT VERIFIED"
+      • Updated tests fail or no tests → No PR
+```
 
-Zero broken PRs, ever. If tests fail, the PR is never opened.
+---
+
+## Implemented Guarantees & Security
+
+- **Containerized Verification**: Runs dependency installation from lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `go.sum`, `Cargo.lock`, `requirements.txt`) with `--ignore-scripts` and no secrets, then runs tests in a separate container with `--network=none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--cpus`, `--memory`, and `TEST_TIMEOUT_MS` timeout. Fails closed if Docker is unavailable or no test suite exists.
+- **Original Test Gate**: Original tests always run against patched source code first. AI-edited tests are separated in the PR body and only used to open a **draft PR** marked `NOT VERIFIED` (with original failure output) when original tests fail and updated tests pass.
+- **Per-Repo & Change Tracking**: `repo_change_status` in SQLite tracks `(repo_id, change_id)` so failed runs retry (up to 3 attempts) and no repository is skipped.
+- **Mandatory API Auth & No Local Path Exposure**: `API_SECRET` is required at startup (constant-time Bearer check) for `POST /api/repos` and `POST /api/trigger`. `repoPath` is rejected by the HTTP API; triggered runs shallow-clone from GitHub.
+- **Least-Privilege GitHub App Auth**: Uses RS256 JWT + repo-scoped installation tokens (`contents: write`, `pull_requests: write`, `metadata: read`). Repo registration and triggers fail closed (`403`) if the GitHub App is not installed on the target repo.
+- **AI Consent & Secret Redaction**: Requires `--allow-ai` (CLI) or per-repo `ai_consent` (server) before sending any code to Qwen, and redacts keys/tokens/private keys (`sk_live_...`, `whsec_...`, `ghp_...`, `AKIA...`, `Bearer ...`, PEM blocks, etc.) via [`redactSecrets`](src/pipeline/redact.ts).
+- **No Auto-Merge**: The GitHub merge API is never called.
+
+---
 
 ## Quick Start
 
 ### Prerequisites
 
-- Node.js 22+
-- A Gemini API key ([get one](https://makersuite.google.com/app/apikey))
-- A GitHub PAT with `repo` and `read:org` scopes
+- **Node.js** `>= 22.0.0`
+- **Docker** (daemon running; verification fails closed if unavailable)
+- **Qwen API key** (`QWEN_API_KEY`, OpenAI-compatible endpoint such as DashScope, OpenRouter, or Ollama)
+- **GitHub App** (`GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY`) with `contents: write`, `pull_requests: write`, and `metadata: read`
 
 ### Setup
 
 ```bash
-git clone https://github.com/patchpilot/patchpilot.git
-cd patchpilot
+git clone https://github.com/Aanya019-coder/Self-Maintaining-APIs.git
+cd Self-Maintaining-APIs
 npm install
 cp .env.example .env
-# Fill in your API keys in .env
+# Fill in QWEN_API_KEY, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, and API_SECRET in .env
 npm run build
+```
+
+### Run Tests
+
+```bash
+# Unit + containerized integration tests
+npm test
+
+# Real Docker container integration tests only
+npm run test:integration
 ```
 
 ### Run the Demo
 
 ```bash
-# Run the full pipeline against the included demo repo
-# with historical Stripe breaking changes
-node --env-file=.env dist/cli/index.js demo
+# Runs the pipeline on ./demo-repo with fixture specs (--skip-pr)
+node --env-file=.env dist/cli/index.js demo --allow-ai
 ```
 
-### CLI Commands
+---
+
+## CLI Reference
 
 | Command | Description |
 |---------|-------------|
-| `patchpilot watch` | Check for Stripe spec changes (one-shot) |
-| `patchpilot watch --fixtures` | Diff the included historical spec fixtures |
-| `patchpilot scan <path>` | Scan a repo for affected Stripe API usages |
-| `patchpilot run --repo <path> --owner <gh-owner> --name <gh-repo>` | Full pipeline → PR |
-| `patchpilot demo` | Demo run with historical breaking changes |
-| `patchpilot serve` | Start web server + landing page |
+| `patchpilot watch [--fixtures]` | One-shot check for Stripe OpenAPI spec changes (live URL or fixtures) |
+| `patchpilot scan <repo-path> [--fixtures] --allow-ai` | Scan a local repo for affected Stripe API usages |
+| `patchpilot run [--repo <path>] --owner <gh-owner> --name <gh-repo> [--branch main] [--fixtures] [--skip-pr] --allow-ai` | Run the full pipeline (clones from GitHub if `--repo` is omitted) |
+| `patchpilot demo [--skip-pr] [--allow-ai]` | Run the pipeline on `./demo-repo` with fixture specs |
+| `patchpilot serve [--port 3000]` | Start the Fastify API server and `node-cron` spec poller |
+| `patchpilot status` | Print total runs, total PRs, and latest run summary from SQLite |
 
-### Web Server
+---
+
+## Web Server & API (`src/server/app.ts`)
+
+Start the server:
 
 ```bash
-node --env-file=.env dist/cli/index.js serve --port 3000
+npm run serve
 # Open http://localhost:3000
 ```
 
-## Architecture
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| `GET` | `/api/status` | None | Health status, latest run, and aggregate counts |
+| `GET` | `/api/changes` | None | Latest 50 detected `breaking_changes` |
+| `GET` | `/api/runs` | None | Latest 20 `pipeline_runs` |
+| `GET` | `/api/repos` | None | Registered repositories |
+| `POST` | `/api/repos` | Bearer `API_SECRET` | Register a repo (`{ owner, name, defaultBranch?, allowAi? }`); requires GitHub App installation |
+| `POST` | `/api/trigger` | Bearer `API_SECRET` | Queue an async run (`{ owner, repo, branch?, useFixtures? }`); requires GitHub App installation and per-repo `allowAi: true` |
+
+---
+
+## Configuration (`.env`)
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `QWEN_API_KEY` | Yes | — | API key for OpenAI-compatible Qwen endpoint |
+| `QWEN_BASE_URL` | No | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | OpenAI-compatible base URL (DashScope, OpenRouter, Ollama, etc.) |
+| `QWEN_MODEL` | No | `qwen2.5-coder-32b-instruct` | Model name |
+| `GITHUB_APP_ID` | Yes | — | GitHub App ID |
+| `GITHUB_APP_PRIVATE_KEY` | Yes | — | GitHub App RSA private key (PEM, `\n`-escaped) |
+| `API_SECRET` | Yes | — | Bearer token protecting `POST /api/trigger` and `POST /api/repos` |
+| `SLACK_WEBHOOK_URL` | No | `null` | Slack incoming webhook for PR notifications |
+| `STRIPE_SPEC_URL` | No | Stripe `spec3.json` raw URL | OpenAPI spec URL to monitor |
+| `PORT` | No | `3000` | HTTP server port |
+| `POLL_INTERVAL_MINUTES` | No | `60` | Spec polling interval in minutes |
+| `TEST_TIMEOUT_MS` | No | `300000` | Container test timeout in milliseconds |
+
+---
+
+## Project Structure
 
 ```
 src/
-├── cli/index.ts          # CLI entry point (commander)
-├── config.ts             # Validated env loading (fail-fast)
-├── types.ts              # Shared pipeline types
-├── db/schema.ts          # SQLite schema + init
+├── cli/index.ts          # Commander CLI entry point
+├── config.ts             # Fail-fast environment configuration
+├── types.ts              # Shared pipeline types & node-cron.d.ts
+├── db/schema.ts          # SQLite schema (WAL mode, foreign keys)
 ├── pipeline/
-│   ├── watcher.ts        # OpenAPI spec diff + change classification
-│   ├── matcher.ts        # Repo scanner (static grep + LLM refinement)
-│   ├── fixer.ts          # LLM code fix generation (3-attempt retry)
-│   ├── verifier.ts       # Sandboxed test runner gate
-│   ├── notifier.ts       # GitHub PR creation + Slack webhook
-│   └── runner.ts         # Pipeline orchestrator
-├── server/app.ts         # Fastify API server
-public/                   # Landing page (HTML/CSS/JS)
-demo-repo/                # Sample Stripe integration for demo
-fixtures/                 # Historical OpenAPI spec excerpts
+│   ├── watcher.ts        # OpenAPI spec fetch, gzip snapshot cache, structural diff
+│   ├── version.ts        # Stripe SDK & pinned apiVersion detection
+│   ├── redact.ts         # In-file secret redaction
+│   ├── llm.ts            # OpenAI-compatible Qwen client
+│   ├── matcher.ts        # Consent-gated static grep + Qwen refinement
+│   ├── fixer.ts          # Consent-gated Qwen patch generation + retry
+│   ├── verifier.ts       # Docker-isolated lockfile install & two-phase test gate
+│   ├── github-auth.ts    # GitHub App JWT & least-privilege installation tokens
+│   ├── notifier.ts       # GitHub PR / draft PR creation + Slack webhook
+│   ├── tracker.ts        # Per-repo & change status tracking + retries
+│   └── runner.ts         # Pipeline orchestrator + simple-git shallow clone
+├── server/app.ts         # Fastify API server + node-cron scheduler
+└── __tests__/            # Unit & real-container integration tests
+public/                   # Static dashboard & landing page
+demo-repo/                # Sample Stripe Node.js app for demo runs
+fixtures/                 # Historical Stripe OpenAPI spec excerpts
 ```
-
-## Security
-
-- **Secrets**: Loaded from env vars only. Process exits on missing required vars.
-- **Repo access**: Shallow clone to temp dir, deleted after each run.
-- **No auto-merge**: The merge API is not called anywhere in the codebase.
-- **Sandboxed tests**: `execFile` (not `exec`), hard timeout, isolated temp dir.
-- **LLM boundaries**: Only affected files sent. `.env` and secret files stripped.
-- **API protection**: `POST /api/trigger` requires Bearer token.
-
-## Required GitHub Token Scopes
-
-| Scope | Why |
-|-------|-----|
-| `repo` | Push branches, open PRs |
-| `read:org` | Verify repo membership |
-
-No admin, delete, or merge scopes needed.
 
 ## License
 

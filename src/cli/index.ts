@@ -38,6 +38,7 @@ program
   .command('scan <repo-path>')
   .description('Scan a repo for Stripe API usages affected by known changes')
   .option('--fixtures', 'Use fixture specs for change detection')
+  .option('--allow-ai', 'Consent to sending redacted code snippets to the AI model')
   .action(async (repoPath, opts) => {
     const { config } = await import('../config.js');
     const { watchForChanges } = await import('../pipeline/watcher.js');
@@ -58,7 +59,9 @@ program
     }
 
     console.log(styleText('cyan', `📂 Scanning ${absPath}...`));
-    const locations = await matchAffectedCode(absPath, watchResult.breakingChanges);
+    const locations = await matchAffectedCode(absPath, watchResult.breakingChanges, {
+      allowAi: Boolean(opts.allowAi),
+    });
 
     if (locations.length === 0) {
       console.log(styleText('green', '✅ No affected code found.'));
@@ -78,20 +81,24 @@ program
 program
   .command('run')
   .description('Full pipeline: detect changes → scan → fix → verify → open PR')
-  .requiredOption('--repo <path>', 'Path to the target repository')
+  .option('--repo <path>', 'Path to local repository (clones from GitHub if omitted)')
   .requiredOption('--owner <owner>', 'GitHub repo owner')
   .requiredOption('--name <name>', 'GitHub repo name')
   .option('--branch <branch>', 'Base branch for PR', 'main')
   .option('--fixtures', 'Use fixture specs for change detection')
   .option('--skip-pr', 'Skip PR creation (dry run)')
+  .option('--allow-ai', 'Consent to sending redacted code to the AI model')
   .action(async (opts) => {
     const { config } = await import('../config.js');
     const { runPipeline } = await import('../pipeline/runner.js');
 
-    const absPath = resolve(opts.repo);
-    if (!existsSync(absPath)) {
-      console.error(styleText('red', `❌ Path not found: ${absPath}`));
-      process.exit(1);
+    let absPath: string | undefined;
+    if (opts.repo) {
+      absPath = resolve(opts.repo);
+      if (!existsSync(absPath)) {
+        console.error(styleText('red', `❌ Path not found: ${absPath}`));
+        process.exit(1);
+      }
     }
 
     const result = await runPipeline({
@@ -101,6 +108,7 @@ program
       baseBranch: opts.branch,
       useFixtures: opts.fixtures,
       skipPr: opts.skipPr,
+      allowAi: Boolean(opts.allowAi),
     });
 
     console.log('\n' + styleText('bold', '📊 Pipeline Summary:'));
@@ -120,6 +128,7 @@ program
   .command('demo')
   .description('Run the full pipeline on the included demo repo with historical Stripe changes')
   .option('--skip-pr', 'Skip PR creation (default for demo)', true)
+  .option('--allow-ai', 'Consent to sending redacted code to the AI model')
   .action(async (opts) => {
     const { config } = await import('../config.js');
     const { runPipeline } = await import('../pipeline/runner.js');
@@ -139,6 +148,7 @@ program
       repo: 'stripe-app',
       useFixtures: true,
       skipPr: opts.skipPr !== false,
+      allowAi: Boolean(opts.allowAi),
     });
 
     console.log('\n' + styleText('bold', '📊 Demo Results:'));
@@ -152,6 +162,12 @@ program
       console.log(`    ${styleText('green', '•')} ${p.file}: ${p.explanation}`);
     }
     console.log(`  Tests:             ${result.testsPassed ? styleText('green', '✅ Passing') : styleText('red', '❌ Failing')}`);
+    console.log(`  Verification case: ${result.verificationStatus}${result.isDraft ? ' (would open DRAFT PR: NOT VERIFIED)' : ''}`);
+    if (result.versionUnknown) {
+      console.log(styleText('yellow', '  Stripe API ver:    unknown (changes not skipped)'));
+    } else if (result.stripeVersionInfo?.pinnedApiVersion) {
+      console.log(`  Stripe API ver:    ${result.stripeVersionInfo.pinnedApiVersion} (SDK: ${result.stripeVersionInfo.sdkVersion ?? 'unknown'})`);
+    }
   });
 
 program

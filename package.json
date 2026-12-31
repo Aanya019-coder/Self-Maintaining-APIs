@@ -15,8 +15,8 @@
     "start": "node --env-file=.env dist/cli/index.js",
     "serve": "node --env-file=.env dist/cli/index.js serve",
     "demo": "node --env-file=.env dist/cli/index.js demo",
-    "test": "node --env-file=.env --test dist/**/*.test.js",
-    "test:integration": "node --env-file=.env --test dist/**/*.integration.test.js"
+    "test": "NODE_ENV=test node --env-file=.env --test dist/**/*.test.js",
+    "test:integration": "NODE_ENV=test node --env-file=.env --test dist/**/*.integration.test.js"
   },
   "dependencies": {
     "@google/generative-ai": "^0.24.0",

@@ -75,10 +75,30 @@ function initSchema(db: Database.Database): void {
       name TEXT NOT NULL,
       clone_url TEXT NOT NULL,
       default_branch TEXT NOT NULL DEFAULT 'main',
+      ai_consent INTEGER NOT NULL DEFAULT 0,
       added_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(owner, name)
     );
+
+    CREATE TABLE IF NOT EXISTS repo_change_status (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      repo_id INTEGER NOT NULL REFERENCES repos(id),
+      snapshot_id INTEGER NOT NULL REFERENCES spec_snapshots(id),
+      change_id INTEGER NOT NULL REFERENCES breaking_changes(id),
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      run_id INTEGER REFERENCES pipeline_runs(id),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(repo_id, change_id)
+    );
   `);
+
+  // Migrate existing repos tables that predate ai_consent
+  const repoCols = db.prepare('PRAGMA table_info(repos)').all() as { name: string }[];
+  if (!repoCols.some((c) => c.name === 'ai_consent')) {
+    db.exec('ALTER TABLE repos ADD COLUMN ai_consent INTEGER NOT NULL DEFAULT 0');
+  }
 }
 
 export function closeDb(): void {

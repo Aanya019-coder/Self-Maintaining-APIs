@@ -12,6 +12,14 @@ export interface BreakingChange {
   newValue: string;
   description: string;
   changelogUrl?: string;
+  specVersion?: string;
+}
+
+export interface StripeVersionInfo {
+  usesStripe: boolean;
+  sdkLanguage: 'node' | 'python' | 'go' | 'ruby' | 'java' | 'unknown';
+  sdkVersion: string | null;
+  pinnedApiVersion: string | null;
 }
 
 export interface AffectedLocation {
@@ -28,7 +36,10 @@ export interface FilePatch {
   diff: string;
   newContent: string;
   explanation: string;
+  isTest?: boolean;
 }
+
+export type VerificationStatus = 'verified' | 'unverified-draft' | 'failed';
 
 export interface PipelineResult {
   runId: number;
@@ -36,12 +47,23 @@ export interface PipelineResult {
   locations: AffectedLocation[];
   patches: FilePatch[];
   testsPassed: boolean;
+  verificationStatus: VerificationStatus;
+  isDraft: boolean;
+  stripeVersionInfo?: StripeVersionInfo;
+  versionUnknown?: boolean;
   prUrl: string | null;
   error: string | null;
 }
 
 export interface VerificationResult {
   passed: boolean;
+  status: VerificationStatus;
+  originalTestsPassed: boolean;
+  originalOutput: string;
+  updatedTestsPassed: boolean | null;
+  updatedOutput: string | null;
   output: string;
   patches: FilePatch[];
+  sourcePatches: FilePatch[];
+  testPatches: FilePatch[];
 }

@@ -1,27 +1,33 @@
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { readdirSync } from 'node:fs';
-import { GoogleGenerativeAI } from '@google/generative-ai';
-import { config } from '../config.js';
+import { createQwenClient, type LlmClient } from './llm.js';
+import { redactSecrets } from './redact.js';
 import type { BreakingChange, AffectedLocation, FilePatch } from '../types.js';
 
 const MAX_RETRIES = 3;
 
+export interface FixOptions {
+  allowAi?: boolean;
+  llmClient?: LlmClient;
+}
+
 /**
- * Generates minimal code fixes for breaking API changes using an LLM.
- * Each affected file gets a targeted prompt with the change context and
- * any co-located test files. Includes retry logic with self-healing on
- * malformed responses.
+ * Generates minimal code fixes for breaking API changes using Qwen.
+ * Requires explicit AI consent and redacts secrets before sending any code.
  */
 export async function generateFixes(
   repoPath: string,
   changes: BreakingChange[],
-  locations: AffectedLocation[]
+  locations: AffectedLocation[],
+  options: FixOptions = {}
 ): Promise<FilePatch[]> {
   if (locations.length === 0) return [];
 
-  const genAI = new GoogleGenerativeAI(config.geminiApiKey);
-  const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
+  if (!options.allowAi) {
+    throw new Error('AI consent required: pass --allow-ai (CLI) or grant per-repo AI consent (server) before sending code to the AI model.');
+  }
+
+  const llm = options.llmClient ?? createQwenClient();
 
   // Group locations by file so we fix each file once
   const locationsByFile = new Map<string, AffectedLocation[]>();
@@ -39,7 +45,7 @@ export async function generateFixes(
     const testFile = findTestFile(repoPath, filePath);
     const testContent = testFile ? readFileSync(join(repoPath, testFile), 'utf-8') : null;
 
-    const patch = await generateSingleFix(model, {
+    const patch = await generateSingleFix(llm, {
       filePath,
       fileContent,
       testFilePath: testFile,
@@ -74,7 +80,7 @@ interface FixResult extends FilePatch {
 }
 
 async function generateSingleFix(
-  model: ReturnType<GoogleGenerativeAI['getGenerativeModel']>,
+  llm: LlmClient,
   ctx: FixContext
 ): Promise<FixResult | null> {
   const changesDesc = ctx.changes.map(c =>
@@ -82,11 +88,14 @@ async function generateSingleFix(
   ).join('\n');
 
   const locationsDesc = ctx.locations.map(loc =>
-    `Line ${loc.startLine}-${loc.endLine}: ${loc.codeSnippet} (${loc.reason})`
+    `Line ${loc.startLine}-${loc.endLine}: ${redactSecrets(loc.codeSnippet)} (${loc.reason})`
   ).join('\n');
 
-  const testSection = ctx.testContent
-    ? `\n\nTEST FILE (${ctx.testFilePath}):\n<code>\n${ctx.testContent}\n</code>\n\nIf the test file references any of the changed fields, update it to match the fix.`
+  const redactedSource = redactSecrets(ctx.fileContent);
+  const redactedTest = ctx.testContent ? redactSecrets(ctx.testContent) : null;
+
+  const testSection = redactedTest
+    ? `\n\nTEST FILE (${ctx.testFilePath}):\n<code>\n${redactedTest}\n</code>\n\nIf the test file references any of the changed fields, update it to match the fix.`
     : '';
 
   const prompt = `You are an expert software engineer. Make the MINIMAL change to fix the breaking API changes in this code file. Preserve all existing behavior — only change what is necessary to adapt to the new API.
@@ -99,7 +108,7 @@ ${locationsDesc}
 
 SOURCE FILE (${ctx.filePath}):
 <code>
-${ctx.fileContent}
+${redactedSource}
 </code>${testSection}
 
 RESPOND WITH ONLY a JSON object (no markdown fences) with these fields:
@@ -126,8 +135,7 @@ RULES:
       : '';
 
     try {
-      const result = await model.generateContent(prompt + retryContext);
-      const text = result.response.text().trim();
+      const text = (await llm.generateText(prompt + retryContext)).trim();
       const jsonText = text.replace(/^```(?:json)?\n?/, '').replace(/\n?```$/, '');
       const parsed = JSON.parse(jsonText) as {
         file: string;
@@ -150,6 +158,7 @@ RULES:
         diff,
         newContent: parsed.newContent,
         explanation: parsed.explanation,
+        isTest: false,
       };
 
       if (parsed.testNewContent && ctx.testFilePath) {
@@ -158,6 +167,7 @@ RULES:
           diff: generateSimpleDiff(ctx.testContent!, parsed.testNewContent, ctx.testFilePath),
           newContent: parsed.testNewContent,
           explanation: `Test file updated to match API changes in ${ctx.filePath}`,
+          isTest: true,
         };
       }
 

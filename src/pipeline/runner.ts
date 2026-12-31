@@ -1,18 +1,28 @@
+import { mkdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { simpleGit } from 'simple-git';
 import { getDb } from '../db/schema.js';
 import { watchForChanges } from './watcher.js';
+import { detectStripeVersion, filterChangesForRepo } from './version.js';
+import { getInstallationToken } from './github-auth.js';
 import { matchAffectedCode } from './matcher.js';
 import { generateFixes } from './fixer.js';
 import { verifyPatches } from './verifier.js';
 import { openPullRequest } from './notifier.js';
-import type { PipelineResult } from '../types.js';
+import type { BreakingChange, PipelineResult } from '../types.js';
 
-interface RunOptions {
-  repoPath: string;
+export interface RunOptions {
+  repoPath?: string;
   owner: string;
   repo: string;
   baseBranch?: string;
   useFixtures?: boolean;
   skipPr?: boolean;
+  allowAi?: boolean;
+  runId?: number;
+  changes?: BreakingChange[];
 }
 
 /**
@@ -21,13 +31,18 @@ interface RunOptions {
  * The entire run is tracked in SQLite for audit and dashboard display.
  */
 export async function runPipeline(options: RunOptions): Promise<PipelineResult> {
-  const { repoPath, owner, repo, baseBranch = 'main', useFixtures = false, skipPr = false } = options;
+  const { owner, repo, baseBranch = 'main', useFixtures = false, skipPr = false, allowAi = false } = options;
 
   const db = getDb();
-  const run = db.prepare(`
-    INSERT INTO pipeline_runs (status, repo_url) VALUES ('started', ?)
-  `).run(`https://github.com/${owner}/${repo}`);
-  const runId = Number(run.lastInsertRowid);
+  let runId = options.runId;
+  if (runId !== undefined) {
+    db.prepare(`UPDATE pipeline_runs SET status = 'started' WHERE id = ?`).run(runId);
+  } else {
+    const run = db.prepare(`
+      INSERT INTO pipeline_runs (status, repo_url) VALUES ('started', ?)
+    `).run(`https://github.com/${owner}/${repo}`);
+    runId = Number(run.lastInsertRowid);
+  }
 
   const updateRun = (fields: Record<string, unknown>) => {
     const sets = Object.entries(fields).map(([k, _]) => `${k} = ?`).join(', ');
@@ -35,28 +50,101 @@ export async function runPipeline(options: RunOptions): Promise<PipelineResult> 
     db.prepare(`UPDATE pipeline_runs SET ${sets} WHERE id = ?`).run(...values, runId);
   };
 
-  try {
-    // Stage 1: Watch for spec changes
-    console.log('🔍 Stage 1: Watching for Stripe API changes...');
-    const watchResult = await watchForChanges(useFixtures);
+  let tempCloneDir: string | null = null;
+  let installationToken: string | null = null;
 
-    if (watchResult.breakingChanges.length === 0) {
-      updateRun({ status: 'completed', changes_detected: 0, finished_at: new Date().toISOString() });
-      console.log('✅ No breaking changes detected.');
-      return { runId, changes: [], locations: [], patches: [], testsPassed: true, prUrl: null, error: null };
+  try {
+    let repoPath = options.repoPath;
+    if (!repoPath) {
+      installationToken = await getInstallationToken(owner, repo);
+      tempCloneDir = join(tmpdir(), `patchpilot-clone-${randomUUID()}`);
+      mkdirSync(tempCloneDir, { recursive: true });
+      const cloneUrl = `https://x-access-token:${installationToken}@github.com/${owner}/${repo}.git`;
+      console.log(`📥 Cloning ${owner}/${repo} (branch: ${baseBranch})...`);
+      await simpleGit().clone(cloneUrl, tempCloneDir, ['--depth', '1', '--branch', baseBranch]);
+      repoPath = tempCloneDir;
+    }
+    // Stage 1: Watch for spec changes (unless pre-supplied by tracker/retry)
+    let detectedChanges: BreakingChange[];
+    if (options.changes) {
+      detectedChanges = options.changes;
+    } else {
+      console.log('🔍 Stage 1: Watching for Stripe API changes...');
+      const watchResult = await watchForChanges(useFixtures);
+      detectedChanges = watchResult.breakingChanges;
     }
 
-    console.log(`⚠️  Found ${watchResult.breakingChanges.length} breaking change(s)`);
-    updateRun({ changes_detected: watchResult.breakingChanges.length });
+    if (detectedChanges.length === 0) {
+      updateRun({ status: 'completed', changes_detected: 0, finished_at: new Date().toISOString() });
+      console.log('✅ No breaking changes detected.');
+      return {
+        runId,
+        changes: [],
+        locations: [],
+        patches: [],
+        testsPassed: true,
+        verificationStatus: 'verified',
+        isDraft: false,
+        prUrl: null,
+        error: null,
+      };
+    }
+
+    console.log(`⚠️  Found ${detectedChanges.length} breaking change(s)`);
+    updateRun({ changes_detected: detectedChanges.length });
+
+    // Stage 1.5: Detect Stripe SDK & pinned API version
+    const stripeVersionInfo = detectStripeVersion(repoPath);
+    const { applicableChanges, skippedChanges, versionUnknown } = filterChangesForRepo(
+      detectedChanges,
+      stripeVersionInfo
+    );
+
+    if (skippedChanges.length > 0) {
+      console.log(`⏭  Skipped ${skippedChanges.length} change(s) not affecting pinned Stripe API version (${stripeVersionInfo.pinnedApiVersion ?? 'N/A'})`);
+    }
+    if (versionUnknown) {
+      console.log('⚠️  Stripe API version is unknown — breaking changes were NOT skipped.');
+    }
+
+    if (applicableChanges.length === 0) {
+      updateRun({ status: 'completed', files_matched: 0, finished_at: new Date().toISOString() });
+      console.log('✅ No breaking changes affect this repo\'s Stripe SDK / pinned API version.');
+      return {
+        runId,
+        changes: detectedChanges,
+        locations: [],
+        patches: [],
+        testsPassed: true,
+        verificationStatus: 'verified',
+        isDraft: false,
+        stripeVersionInfo,
+        versionUnknown,
+        prUrl: null,
+        error: null,
+      };
+    }
 
     // Stage 2: Match affected code
     console.log('📂 Stage 2: Scanning repo for affected code...');
-    const locations = await matchAffectedCode(repoPath, watchResult.breakingChanges);
+    const locations = await matchAffectedCode(repoPath, applicableChanges, { allowAi });
 
     if (locations.length === 0) {
       updateRun({ status: 'completed', files_matched: 0, finished_at: new Date().toISOString() });
       console.log('✅ No affected code found in repo.');
-      return { runId, changes: watchResult.breakingChanges, locations: [], patches: [], testsPassed: true, prUrl: null, error: null };
+      return {
+        runId,
+        changes: applicableChanges,
+        locations: [],
+        patches: [],
+        testsPassed: true,
+        verificationStatus: 'verified',
+        isDraft: false,
+        stripeVersionInfo,
+        versionUnknown,
+        prUrl: null,
+        error: null,
+      };
     }
 
     console.log(`📍 Found ${locations.length} affected location(s)`);
@@ -64,18 +152,30 @@ export async function runPipeline(options: RunOptions): Promise<PipelineResult> 
 
     // Stage 3: Generate fixes
     console.log('🛠  Stage 3: Generating code fixes...');
-    const patches = await generateFixes(repoPath, watchResult.breakingChanges, locations);
+    const patches = await generateFixes(repoPath, applicableChanges, locations, { allowAi });
 
     if (patches.length === 0) {
       updateRun({ status: 'failed', error_message: 'Fix generation produced no patches', finished_at: new Date().toISOString() });
       console.error('❌ Fix generation failed — no patches produced.');
-      return { runId, changes: watchResult.breakingChanges, locations, patches: [], testsPassed: false, prUrl: null, error: 'Fix generation failed' };
+      return {
+        runId,
+        changes: applicableChanges,
+        locations,
+        patches: [],
+        testsPassed: false,
+        verificationStatus: 'failed',
+        isDraft: false,
+        stripeVersionInfo,
+        versionUnknown,
+        prUrl: null,
+        error: 'Fix generation failed',
+      };
     }
 
     console.log(`🔧 Generated ${patches.length} patch(es)`);
     updateRun({ patches_generated: patches.length });
 
-    // Stage 4: Verify patches
+    // Stage 4: Verify patches (two-phase gate)
     console.log('✅ Stage 4: Running test suite against patches...');
     const verification = await verifyPatches(repoPath, patches);
 
@@ -83,12 +183,29 @@ export async function runPipeline(options: RunOptions): Promise<PipelineResult> 
 
     if (!verification.passed) {
       updateRun({ status: 'failed', error_message: `Tests failed:\n${verification.output}`, finished_at: new Date().toISOString() });
-      console.error('❌ Tests failed — PR will NOT be opened.');
+      console.error('❌ Verification failed — PR will NOT be opened.');
       console.error(verification.output);
-      return { runId, changes: watchResult.breakingChanges, locations, patches, testsPassed: false, prUrl: null, error: 'Tests failed after patching' };
+      return {
+        runId,
+        changes: applicableChanges,
+        locations,
+        patches,
+        testsPassed: false,
+        verificationStatus: 'failed',
+        isDraft: false,
+        stripeVersionInfo,
+        versionUnknown,
+        prUrl: null,
+        error: 'Tests failed after patching',
+      };
     }
 
-    console.log('✅ All tests pass!');
+    const isDraft = verification.status === 'unverified-draft';
+    if (isDraft) {
+      console.log('⚠️  Original tests failed, but AI-edited tests pass — PR will be opened as DRAFT (NOT VERIFIED).');
+    } else {
+      console.log('✅ Original tests pass on patched code!');
+    }
 
     // Stage 5: Open PR + notify
     let prUrl: string | null = null;
@@ -98,8 +215,11 @@ export async function runPipeline(options: RunOptions): Promise<PipelineResult> 
         owner,
         repo,
         baseBranch,
-        changes: watchResult.breakingChanges,
+        changes: applicableChanges,
         patches: verification.patches,
+        verification,
+        stripeVersionInfo,
+        versionUnknown,
         runId,
       });
       console.log(`🎉 PR opened: ${prUrl}`);
@@ -112,17 +232,42 @@ export async function runPipeline(options: RunOptions): Promise<PipelineResult> 
 
     return {
       runId,
-      changes: watchResult.breakingChanges,
+      changes: applicableChanges,
       locations,
       patches: verification.patches,
       testsPassed: true,
+      verificationStatus: verification.status,
+      isDraft,
+      stripeVersionInfo,
+      versionUnknown,
       prUrl,
       error: null,
     };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    const message = installationToken
+      ? rawMessage.replaceAll(installationToken, '***')
+      : rawMessage;
     updateRun({ status: 'failed', error_message: message, finished_at: new Date().toISOString() });
     console.error(`💥 Pipeline failed: ${message}`);
-    return { runId, changes: [], locations: [], patches: [], testsPassed: false, prUrl: null, error: message };
+    return {
+      runId,
+      changes: [],
+      locations: [],
+      patches: [],
+      testsPassed: false,
+      verificationStatus: 'failed',
+      isDraft: false,
+      prUrl: null,
+      error: message,
+    };
+  } finally {
+    if (tempCloneDir) {
+      try {
+        rmSync(tempCloneDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of temporary clone
+      }
+    }
   }
 }

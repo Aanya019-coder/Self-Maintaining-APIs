@@ -12,7 +12,11 @@ describe('config', () => {
   });
 
   it('provides configured or placeholder values for external services', () => {
-    assert.ok(typeof config.geminiApiKey === 'string');
-    assert.ok(typeof config.githubToken === 'string');
+    assert.ok(typeof config.qwenApiKey === 'string');
+    assert.ok(typeof config.qwenBaseUrl === 'string');
+    assert.ok(typeof config.qwenModel === 'string');
+    assert.ok(typeof config.githubAppId === 'string');
+    assert.ok(typeof config.githubAppPrivateKey === 'string');
+    assert.ok(typeof config.apiSecret === 'string');
   });
 });

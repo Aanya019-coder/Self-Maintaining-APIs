@@ -1,8 +1,13 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative, extname } from 'node:path';
-import { GoogleGenerativeAI } from '@google/generative-ai';
-import { config } from '../config.js';
+import { createQwenClient, type LlmClient } from './llm.js';
+import { redactSecrets } from './redact.js';
 import type { BreakingChange, AffectedLocation } from '../types.js';
+
+export interface MatchOptions {
+  allowAi?: boolean;
+  llmClient?: LlmClient;
+}
 
 const CODE_EXTENSIONS = new Set(['.ts', '.js', '.tsx', '.jsx', '.mjs', '.cjs', '.py', '.rb', '.go', '.java']);
 const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'coverage', '__pycache__']);
@@ -15,9 +20,14 @@ const SECRET_PATTERNS = [/\.env/, /\.secret\./, /\.key$/, /credentials/i, /\.pem
  */
 export async function matchAffectedCode(
   repoPath: string,
-  changes: BreakingChange[]
+  changes: BreakingChange[],
+  options: MatchOptions = {}
 ): Promise<AffectedLocation[]> {
   if (changes.length === 0) return [];
+
+  if (!options.allowAi) {
+    throw new Error('AI consent required: pass --allow-ai (CLI) or grant per-repo AI consent (server) before sending code to the AI model.');
+  }
 
   const searchTerms = buildSearchTerms(changes);
   const codeFiles = collectCodeFiles(repoPath);
@@ -25,7 +35,7 @@ export async function matchAffectedCode(
 
   if (candidates.length === 0) return [];
 
-  return refineWithLlm(candidates, changes);
+  return refineWithLlm(candidates, changes, options.llmClient ?? createQwenClient());
 }
 
 interface GrepCandidate {
@@ -110,21 +120,21 @@ function staticGrep(repoPath: string, files: string[], terms: string[]): GrepCan
 
 async function refineWithLlm(
   candidates: GrepCandidate[],
-  changes: BreakingChange[]
+  changes: BreakingChange[],
+  llm: LlmClient
 ): Promise<AffectedLocation[]> {
-  const genAI = new GoogleGenerativeAI(config.geminiApiKey);
-  const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
-
   const changesDescription = changes.map(c =>
     `- ${c.description} (${c.type}: "${c.oldValue}" → "${c.newValue}")`
   ).join('\n');
 
-  const filesContext = candidates.map(c => {
-    const relevantLines = c.matchedLines.map(m =>
-      `  Line ${m.line}: ${m.text}`
-    ).join('\n');
-    return `File: ${c.relativePath}\nMatched terms: ${c.matchedTerms.join(', ')}\nRelevant lines:\n${relevantLines}`;
-  }).join('\n\n---\n\n');
+  const filesContext = redactSecrets(
+    candidates.map(c => {
+      const relevantLines = c.matchedLines.map(m =>
+        `  Line ${m.line}: ${m.text}`
+      ).join('\n');
+      return `File: ${c.relativePath}\nMatched terms: ${c.matchedTerms.join(', ')}\nRelevant lines:\n${relevantLines}`;
+    }).join('\n\n---\n\n')
+  );
 
   const prompt = `You are an expert code analyst. Given the following API breaking changes and candidate code files, determine which code locations are ACTUALLY affected and need to be updated.
 
@@ -150,8 +160,7 @@ RULES:
 
 Respond with ONLY a valid JSON array, no markdown, no explanation.`;
 
-  const result = await model.generateContent(prompt);
-  const text = result.response.text().trim();
+  const text = (await llm.generateText(prompt)).trim();
 
   // Strip markdown code fences if the model wraps the response
   const jsonText = text.replace(/^```(?:json)?\n?/, '').replace(/\n?```$/, '');
