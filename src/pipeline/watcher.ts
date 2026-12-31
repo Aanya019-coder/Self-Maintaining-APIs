@@ -41,7 +41,7 @@ export async function watchForChanges(useFixtures = false): Promise<SpecDiffResu
   const changes = rawChanges.map((c) => ({
     ...c,
     specVersion: newSpec.version,
-    needsManualReview: c.type !== 'field-renamed',
+    needsManualReview: c.needsManualReview ?? (c.type !== 'field-renamed'),
   }));
   const snapshotId = storeSnapshot(newSpec.hash, newSpec.version, config.stripeSpecUrl);
 
@@ -164,9 +164,9 @@ function storeSnapshot(hash: string, version: string, sourceUrl: string): number
 
 /**
  * Structural diff between two OpenAPI specs.
- * Detects field removals, renames, type changes, and endpoint deprecations.
- * This is a purpose-built differ for the Stripe-specific breaking changes we track,
- * not a general-purpose OpenAPI diff engine.
+ * Detects endpoint removals/deprecations, field removals/renames, and type changes
+ * across requestBody and components.schemas (handling $ref, allOf, anyOf, oneOf,
+ * and nested object properties up to depth 5).
  */
 export function diffSpecs(
   oldSpec: Record<string, unknown>,
@@ -193,6 +193,7 @@ export function diffSpecs(
         newValue: 'removed',
         description: `Endpoint ${path} was removed from the API`,
         changelogUrl: 'https://docs.stripe.com/changelog',
+        needsManualReview: true,
       });
       continue;
     }
@@ -214,42 +215,26 @@ export function diffSpecs(
           newValue: 'deprecated',
           description: `${method.toUpperCase()} ${path} is now deprecated`,
           changelogUrl: 'https://docs.stripe.com/changelog',
+          needsManualReview: true,
         });
       }
 
-      // Compare request body properties (resolving $ref if present)
+      // Compare request body properties (resolving $ref, allOf, nested properties)
       const oldProps = extractRequestProperties(oldOp, oldSpec);
       const newProps = extractRequestProperties(newOperation, newSpec);
 
-      for (const [propName, oldProp] of Object.entries(oldProps)) {
-        if (!(propName in newProps)) {
-          // Field removed — check if it was renamed by looking for new fields not in old
-          const possibleRename = findPossibleRename(propName, oldProp, newProps, oldProps);
-          if (possibleRename) {
-            changes.push({
-              type: 'field-renamed',
-              path,
-              method: method.toUpperCase(),
-              field: propName,
-              oldValue: propName,
-              newValue: possibleRename,
-              description: `Parameter "${propName}" was renamed to "${possibleRename}" on ${method.toUpperCase()} ${path}`,
-              changelogUrl: 'https://docs.stripe.com/changelog',
-            });
-          } else {
-            changes.push({
-              type: 'field-removed',
-              path,
-              method: method.toUpperCase(),
-              field: propName,
-              oldValue: propName,
-              newValue: '',
-              description: `Parameter "${propName}" was removed from ${method.toUpperCase()} ${path}`,
-              changelogUrl: 'https://docs.stripe.com/changelog',
-            });
-          }
-        }
-      }
+      comparePropertyMaps({
+        oldProps,
+        newProps,
+        oldSpec,
+        newSpec,
+        path,
+        method: method.toUpperCase(),
+        prefix: '',
+        isResponseSchema: false,
+        changes,
+        depth: 0,
+      });
     }
   }
 
@@ -258,71 +243,229 @@ export function diffSpecs(
     const newSchema = newSchemas[schemaName];
     if (!newSchema) continue;
 
-    const oldProps = (oldSchema.properties ?? {}) as Record<string, Record<string, unknown>>;
-    const newProps = (newSchema.properties ?? {}) as Record<string, Record<string, unknown>>;
+    const oldProps = extractSchemaProperties(oldSchema, oldSpec);
+    const newProps = extractSchemaProperties(newSchema, newSpec);
 
-    for (const [propName, oldProp] of Object.entries(oldProps)) {
-      if (!(propName in newProps)) {
-        const possibleRename = findPossibleRename(propName, oldProp, newProps, oldProps);
-        if (possibleRename) {
-          changes.push({
-            type: 'field-renamed',
-            path: `#/components/schemas/${schemaName}`,
-            method: 'SCHEMA',
-            field: propName,
-            oldValue: propName,
-            newValue: possibleRename,
-            description: `Response field "${propName}" was renamed to "${possibleRename}" on ${schemaName} schema`,
-            changelogUrl: 'https://docs.stripe.com/changelog',
-          });
-        } else {
-          changes.push({
-            type: 'field-removed',
-            path: `#/components/schemas/${schemaName}`,
-            method: 'SCHEMA',
-            field: propName,
-            oldValue: propName,
-            newValue: '',
-            description: `Response field "${propName}" was removed from ${schemaName} schema`,
-            changelogUrl: 'https://docs.stripe.com/changelog',
-          });
-        }
-      } else {
-        // Check for type changes
-        const newProp = newProps[propName];
-        if (oldProp.type !== newProp.type) {
-          changes.push({
-            type: 'type-changed',
-            path: `#/components/schemas/${schemaName}`,
-            method: 'SCHEMA',
-            field: propName,
-            oldValue: String(oldProp.type),
-            newValue: String(newProp.type),
-            description: `Field "${propName}" on ${schemaName} changed type from ${oldProp.type} to ${newProp.type}`,
-            changelogUrl: 'https://docs.stripe.com/changelog',
-          });
-        }
-      }
-    }
+    comparePropertyMaps({
+      oldProps,
+      newProps,
+      oldSpec,
+      newSpec,
+      path: `#/components/schemas/${schemaName}`,
+      method: 'SCHEMA',
+      prefix: '',
+      isResponseSchema: true,
+      schemaName,
+      changes,
+      depth: 0,
+    });
   }
 
   return deduplicateChanges(changes);
 }
 
+const MAX_NESTED_DEPTH = 5;
+
+function comparePropertyMaps(opts: {
+  oldProps: Record<string, Record<string, unknown>>;
+  newProps: Record<string, Record<string, unknown>>;
+  oldSpec: Record<string, unknown>;
+  newSpec: Record<string, unknown>;
+  path: string;
+  method: string;
+  prefix: string;
+  isResponseSchema: boolean;
+  schemaName?: string;
+  changes: BreakingChange[];
+  depth: number;
+}): void {
+  const { oldProps, newProps, oldSpec, newSpec, path, method, prefix, isResponseSchema, schemaName, changes, depth } = opts;
+
+  for (const [propName, oldProp] of Object.entries(oldProps)) {
+    const fullField = prefix ? `${prefix}.${propName}` : propName;
+
+    if (!(propName in newProps)) {
+      const possibleRename = findPossibleRename(propName, oldProp, newProps, oldProps, oldSpec, newSpec);
+      if (possibleRename) {
+        const newField = prefix ? `${prefix}.${possibleRename}` : possibleRename;
+        const oldType = describeSchemaType(oldProp, oldSpec);
+        const newType = describeSchemaType(newProps[possibleRename], newSpec);
+        const unclear = oldType === 'unknown' || newType === 'unknown';
+        changes.push({
+          type: 'field-renamed',
+          path,
+          method,
+          field: fullField,
+          oldValue: fullField,
+          newValue: newField,
+          description: isResponseSchema
+            ? `Response field "${fullField}" was renamed to "${newField}" on ${schemaName} schema`
+            : `Parameter "${fullField}" was renamed to "${newField}" on ${method} ${path}`,
+          changelogUrl: 'https://docs.stripe.com/changelog',
+          needsManualReview: unclear,
+        });
+      } else {
+        changes.push({
+          type: 'field-removed',
+          path,
+          method,
+          field: fullField,
+          oldValue: fullField,
+          newValue: '',
+          description: isResponseSchema
+            ? `Response field "${fullField}" was removed from ${schemaName} schema`
+            : `Parameter "${fullField}" was removed from ${method} ${path}`,
+          changelogUrl: 'https://docs.stripe.com/changelog',
+          needsManualReview: true,
+        });
+      }
+      continue;
+    }
+
+    const newProp = newProps[propName];
+    const oldType = describeSchemaType(oldProp, oldSpec);
+    const newType = describeSchemaType(newProp, newSpec);
+
+    if (oldType !== newType) {
+      changes.push({
+        type: 'type-changed',
+        path,
+        method,
+        field: fullField,
+        oldValue: oldType,
+        newValue: newType,
+        description: isResponseSchema
+          ? `Field "${fullField}" on ${schemaName} changed type from ${oldType} to ${newType}`
+          : `Parameter "${fullField}" on ${method} ${path} changed type from ${oldType} to ${newType}`,
+        changelogUrl: 'https://docs.stripe.com/changelog',
+        needsManualReview: true,
+      });
+    }
+
+    // Recurse into nested object properties up to MAX_NESTED_DEPTH
+    if (depth < MAX_NESTED_DEPTH) {
+      const oldNested = extractSchemaProperties(oldProp, oldSpec);
+      const newNested = extractSchemaProperties(newProp, newSpec);
+      if (Object.keys(oldNested).length > 0 && Object.keys(newNested).length > 0) {
+        comparePropertyMaps({
+          oldProps: oldNested,
+          newProps: newNested,
+          oldSpec,
+          newSpec,
+          path,
+          method,
+          prefix: fullField,
+          isResponseSchema,
+          schemaName,
+          changes,
+          depth: depth + 1,
+        });
+      }
+    }
+  }
+}
+
 function resolveSchemaRef(
   schema: Record<string, unknown> | undefined,
-  rootSpec: Record<string, unknown>
+  rootSpec: Record<string, unknown>,
+  seenRefs: Set<string> = new Set()
 ): Record<string, unknown> | undefined {
   if (!schema) return undefined;
   const ref = schema.$ref;
   if (typeof ref !== 'string' || !ref.startsWith('#/components/schemas/')) {
     return schema;
   }
+  if (seenRefs.has(ref)) return schema;
+  const nextSeen = new Set(seenRefs);
+  nextSeen.add(ref);
+
   const schemaName = ref.slice('#/components/schemas/'.length);
   const schemas = (rootSpec.components as Record<string, unknown> | undefined)?.schemas as
     | Record<string, Record<string, unknown>>
     | undefined;
-  return schemas?.[schemaName] ?? schema;
+  const target = schemas?.[schemaName];
+  if (!target) return schema;
+  return resolveSchemaRef(target, rootSpec, nextSeen);
+}
+
+function extractSchemaProperties(
+  schema: Record<string, unknown> | undefined,
+  rootSpec: Record<string, unknown>,
+  seenRefs: Set<string> = new Set()
+): Record<string, Record<string, unknown>> {
+  const resolved = resolveSchemaRef(schema, rootSpec, seenRefs);
+  if (!resolved) return {};
+
+  const merged: Record<string, Record<string, unknown>> = {};
+
+  if (Array.isArray(resolved.allOf)) {
+    for (const branch of resolved.allOf) {
+      if (branch && typeof branch === 'object') {
+        Object.assign(
+          merged,
+          extractSchemaProperties(branch as Record<string, unknown>, rootSpec, seenRefs)
+        );
+      }
+    }
+  }
+
+  if (resolved.properties && typeof resolved.properties === 'object') {
+    Object.assign(merged, resolved.properties as Record<string, Record<string, unknown>>);
+  }
+
+  return merged;
+}
+
+export function describeSchemaType(
+  schema: Record<string, unknown> | undefined,
+  rootSpec: Record<string, unknown>,
+  seenRefs: Set<string> = new Set()
+): string {
+  if (!schema) return 'unknown';
+
+  if (typeof schema.$ref === 'string' && schema.$ref.startsWith('#/components/schemas/')) {
+    const refName = schema.$ref.slice('#/components/schemas/'.length);
+    if (seenRefs.has(schema.$ref)) return `ref(${refName})`;
+    const nextSeen = new Set(seenRefs);
+    nextSeen.add(schema.$ref);
+    const resolved = resolveSchemaRef(schema, rootSpec, seenRefs);
+    if (resolved && resolved !== schema) {
+      const inner = describeSchemaType(resolved, rootSpec, nextSeen);
+      return inner === 'unknown' ? `ref(${refName})` : inner;
+    }
+    return `ref(${refName})`;
+  }
+
+  if (Array.isArray(schema.anyOf)) {
+    const parts = schema.anyOf
+      .filter((b): b is Record<string, unknown> => Boolean(b) && typeof b === 'object')
+      .map((b) => describeSchemaType(b, rootSpec, seenRefs));
+    return parts.length > 0 ? `anyOf(${parts.join(', ')})` : 'unknown';
+  }
+
+  if (Array.isArray(schema.oneOf)) {
+    const parts = schema.oneOf
+      .filter((b): b is Record<string, unknown> => Boolean(b) && typeof b === 'object')
+      .map((b) => describeSchemaType(b, rootSpec, seenRefs));
+    return parts.length > 0 ? `oneOf(${parts.join(', ')})` : 'unknown';
+  }
+
+  if (Array.isArray(schema.allOf)) {
+    const parts = schema.allOf
+      .filter((b): b is Record<string, unknown> => Boolean(b) && typeof b === 'object')
+      .map((b) => describeSchemaType(b, rootSpec, seenRefs));
+    return parts.length > 0 ? `allOf(${parts.join(', ')})` : 'unknown';
+  }
+
+  if (typeof schema.type === 'string' && schema.type.length > 0) {
+    return schema.type;
+  }
+
+  if (schema.properties && typeof schema.properties === 'object') {
+    return 'object';
+  }
+
+  return 'unknown';
 }
 
 function extractRequestProperties(
@@ -335,12 +478,7 @@ function extractRequestProperties(
   if (!content) return {};
   const formData = content['application/x-www-form-urlencoded'] ?? content['application/json'];
   if (!formData) return {};
-  const schema = resolveSchemaRef(
-    formData.schema as Record<string, unknown> | undefined,
-    rootSpec
-  );
-  if (!schema) return {};
-  return (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+  return extractSchemaProperties(formData.schema as Record<string, unknown> | undefined, rootSpec);
 }
 
 /**
@@ -351,15 +489,18 @@ function findPossibleRename(
   removedField: string,
   removedProp: Record<string, unknown>,
   newProps: Record<string, Record<string, unknown>>,
-  oldProps: Record<string, Record<string, unknown>>
+  oldProps: Record<string, Record<string, unknown>>,
+  oldSpec: Record<string, unknown>,
+  newSpec: Record<string, unknown>
 ): string | null {
-  const removedType = removedProp.type;
+  const removedType = describeSchemaType(removedProp, oldSpec);
+  if (removedType === 'unknown') return null;
 
   for (const [newName, newProp] of Object.entries(newProps)) {
     // Skip fields that existed in the old spec (they weren't added as part of a rename)
     if (newName in oldProps) continue;
     // Type must match for a rename to be plausible
-    if (newProp.type !== removedType) continue;
+    if (describeSchemaType(newProp, newSpec) !== removedType) continue;
 
     // Check for semantic similarity in field names or descriptions
     const removedDesc = String(removedProp.description ?? '').toLowerCase();
@@ -378,12 +519,12 @@ function findPossibleRename(
 }
 
 /**
- * Remove duplicate changes (same field + path reported from both request and schema analysis).
+ * Remove duplicate changes while preserving distinct endpoint paths and methods.
  */
 function deduplicateChanges(changes: BreakingChange[]): BreakingChange[] {
   const seen = new Set<string>();
   return changes.filter(c => {
-    const key = `${c.type}:${c.field}:${c.oldValue}:${c.newValue}`;
+    const key = `${c.type}:${c.path}:${c.method}:${c.field}:${c.oldValue}:${c.newValue}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;

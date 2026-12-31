@@ -51,6 +51,7 @@ describe('notifier PR formatting', () => {
     assert.ok(body.includes('All original tests pass'));
     assert.ok(body.includes('src/payments.js'));
     assert.ok(!body.includes('AI-Edited Tests (Separate)'));
+    assert.ok(body.includes('Not inspected'));
   });
 
   it('formats unverified draft PR with failure output and AI-edited tests separated', () => {
