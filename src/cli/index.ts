@@ -157,13 +157,25 @@ program
       const tag = c.needsManualReview ? styleText('yellow', ' [needs manual review]') : '';
       console.log(`    ${styleText('yellow', '•')} ${c.description}${tag}`);
     }
-    console.log(`  Affected files:    ${result.locations.length}`);
-    console.log(`  Patches generated: ${result.patches.length}`);
+    const affectedFilesCount = new Set(result.locations.map((l) => l.file)).size;
+    console.log(`  Affected source files: ${affectedFilesCount} (${result.locations.length} location(s))`);
+    console.log(`  Patches generated:     ${result.patches.length}`);
     for (const p of result.patches) {
       console.log(`    ${styleText('green', '•')} ${p.file}: ${p.explanation}`);
     }
-    console.log(`  Tests:             ${result.testsPassed ? styleText('green', '✅ Passing') : styleText('red', '❌ Failing')}`);
-    console.log(`  Verification case: ${result.verificationStatus}${result.isDraft ? ' (would open DRAFT PR: NOT VERIFIED)' : ''}`);
+    const originalTestsLabel = result.verificationStatus === 'verified'
+      ? styleText('green', 'passed')
+      : styleText('red', 'failed');
+    const aiUpdatedTestsLabel = result.verificationStatus === 'verified'
+      ? styleText('dim', 'not needed')
+      : result.verificationStatus === 'unverified-draft'
+        ? styleText('green', 'passed')
+        : result.patches.some((p) => p.isTest)
+          ? styleText('red', 'failed')
+          : styleText('dim', 'none');
+    console.log(`  Original tests:        ${originalTestsLabel}`);
+    console.log(`  AI-updated tests:      ${aiUpdatedTestsLabel}`);
+    console.log(`  Verification case:     ${result.verificationStatus}${result.isDraft ? ' (would open DRAFT PR: NOT VERIFIED)' : ''}`);
     if (result.versionUnknown) {
       console.log(styleText('yellow', '  Stripe API ver:    unknown (changes not skipped)'));
     } else if (result.stripeVersionInfo?.pinnedApiVersion) {
