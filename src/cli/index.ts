@@ -112,15 +112,84 @@ program
     });
 
     console.log('\n' + styleText('bold', '📊 Pipeline Summary:'));
-    console.log(`  Changes detected: ${result.changes.length}`);
-    console.log(`  Locations found:  ${result.locations.length}`);
-    console.log(`  Patches created:  ${result.patches.length}`);
-    console.log(`  Tests passed:     ${result.testsPassed ? '✅' : '❌'}`);
-    console.log(`  PR URL:           ${result.prUrl ?? 'N/A'}`);
+    console.log(`  Changes detected:      ${result.changes.length}`);
+    console.log(`  Affected source files: ${new Set(result.locations.map((l) => l.file)).size} (${result.locations.length} location(s))`);
+    console.log(`  Patches created:       ${result.patches.length}`);
+    const runOriginalLabel = result.verificationStatus === 'verified'
+      ? styleText('green', 'passed')
+      : styleText('red', 'failed');
+    const runAiLabel = result.verificationStatus === 'verified'
+      ? styleText('dim', 'not needed')
+      : result.verificationStatus === 'unverified-draft'
+        ? styleText('green', 'passed')
+        : result.patches.some((p) => p.isTest)
+          ? styleText('red', 'failed')
+          : styleText('dim', 'none');
+    console.log(`  Original tests:        ${runOriginalLabel}`);
+    console.log(`  AI-updated tests:      ${runAiLabel}`);
+    console.log(`  Verification case:     ${result.verificationStatus}${result.isDraft ? ' (DRAFT PR: NOT VERIFIED)' : ''}`);
+    console.log(`  PR URL:                ${result.prUrl ?? 'N/A'}`);
 
     if (result.error) {
       console.error(styleText('red', `\n❌ Error: ${result.error}`));
       process.exit(1);
+    }
+  });
+
+program
+  .command('report <repo-path>')
+  .description('Read-only impact report between two Stripe OpenAPI specs (no GitHub App, API_SECRET, or Docker needed)')
+  .requiredOption('--from <spec>', 'Old Stripe spec version tag (e.g. v2500) or JSON file path')
+  .requiredOption('--to <spec>', 'New Stripe spec version tag (e.g. v2608) or JSON file path')
+  .option('--allow-ai', 'Use AI (Qwen) to refine affected locations (redacts secrets)')
+  .action(async (repoPath, opts) => {
+    const { runReport } = await import('../pipeline/report.js');
+    const absPath = resolve(repoPath);
+    if (!existsSync(absPath)) {
+      console.error(styleText('red', `❌ Path not found: ${absPath}`));
+      process.exit(1);
+    }
+
+    console.log(styleText('cyan', `🔍 Comparing Stripe specs ${opts.from} → ${opts.to} against ${absPath}...`));
+    const report = await runReport({
+      repoPath: absPath,
+      from: opts.from,
+      to: opts.to,
+      allowAi: Boolean(opts.allowAi),
+    });
+
+    console.log('\n' + styleText('bold', '📋 PatchPilot Read-Only Report'));
+    console.log(`  Spec versions:     ${report.fromVersion} → ${report.toVersion}`);
+    console.log(`  AI refinement:     ${report.usedAi ? 'enabled (--allow-ai)' : 'disabled (static grep only; pass --allow-ai to refine)'}`);
+    if (report.versionUnknown) {
+      console.log(styleText('yellow', '  Stripe API ver:    unknown (changes not skipped)'));
+    } else if (report.stripeVersionInfo.pinnedApiVersion) {
+      console.log(`  Stripe API ver:    ${report.stripeVersionInfo.pinnedApiVersion} (SDK: ${report.stripeVersionInfo.sdkVersion ?? 'unknown'})`);
+    }
+
+    console.log(`\n  Affected source files (${report.affectedFiles.length}):`);
+    if (report.affectedFiles.length === 0) {
+      console.log('    (none)');
+    } else {
+      for (const file of report.affectedFiles) {
+        const locs = report.affectedLocations.filter((l) => l.file === file);
+        const lines = locs.map((l) => l.startLine).join(', ');
+        console.log(`    • ${file} (line(s): ${lines})`);
+      }
+    }
+
+    console.log(`\n  Needs manual review (${report.manualReviewChanges.length}):`);
+    if (report.manualReviewChanges.length === 0) {
+      console.log('    (none)');
+    } else {
+      for (const c of report.manualReviewChanges) {
+        console.log(`    • [${c.type}] ${c.description}`);
+      }
+    }
+
+    console.log('\n  Not inspected by spec diff:');
+    for (const item of report.uninspected) {
+      console.log(`    - ${item}`);
     }
   });
 

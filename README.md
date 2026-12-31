@@ -60,21 +60,33 @@ OpenAPI Spec (Live URL or Fixtures)
 
 ---
 
-## Quick Start
+### Quick Start (Self-Hosted Beta)
 
-### Prerequisites
+#### 1. Read-Only Impact Report (No Secrets, GitHub App, or Docker Required)
 
-- **Node.js** `>= 22.0.0`
-- **Docker** (daemon running; verification fails closed if unavailable)
-- **Qwen API key** (`QWEN_API_KEY`, OpenAI-compatible endpoint such as DashScope, OpenRouter, or Ollama)
-- **GitHub App** (`GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY`) with `contents: write`, `pull_requests: write`, and `metadata: read`
-
-### Setup
+If you just want to check a local repository against two Stripe OpenAPI versions:
 
 ```bash
 git clone https://github.com/Aanya019-coder/Self-Maintaining-APIs.git
 cd Self-Maintaining-APIs
 npm install
+npm run build
+
+# Compare two published Stripe OpenAPI releases (or local spec JSON files)
+node dist/cli/index.js report ./demo-repo --from v2500 --to v2608
+node dist/cli/index.js report ./demo-repo --from fixtures/stripe-spec-old.json --to fixtures/stripe-spec-new.json
+```
+
+Pass `--allow-ai` (requires `QWEN_API_KEY` in `.env`) to refine static matches with Qwen after redacting in-file secrets.
+
+#### 2. Full Auto-Fix & PR Setup (Docker + Qwen + GitHub App)
+
+- **Node.js** `>= 22.0.0`
+- **Docker** (daemon running; verification fails closed if unavailable)
+- **Qwen API key** (`QWEN_API_KEY`, OpenAI-compatible endpoint such as OpenRouter, DashScope, or Ollama)
+- **GitHub App** (`GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY`) with `Contents: Read & write`, `Pull requests: Read & write`, and `Metadata: Read-only`
+
+```bash
 cp .env.example .env
 # Fill in QWEN_API_KEY, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, and API_SECRET in .env
 npm run build
@@ -103,6 +115,7 @@ node --env-file=.env dist/cli/index.js demo --allow-ai
 
 | Command | Description |
 |---------|-------------|
+| `patchpilot report <repo-path> --from <spec> --to <spec> [--allow-ai]` | Read-only impact report (no GitHub App, `API_SECRET`, or Docker required) |
 | `patchpilot watch [--fixtures]` | One-shot check for Stripe OpenAPI spec changes (live URL or fixtures) |
 | `patchpilot scan <repo-path> [--fixtures] --allow-ai` | Scan a local repo for affected Stripe API usages |
 | `patchpilot run [--repo <path>] --owner <gh-owner> --name <gh-repo> [--branch main] [--fixtures] [--skip-pr] --allow-ai` | Run the full pipeline (clones from GitHub if `--repo` is omitted) |

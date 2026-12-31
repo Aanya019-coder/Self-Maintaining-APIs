@@ -34,12 +34,20 @@ function intEnv(name: string, fallback: number): number {
 }
 
 export const config = Object.freeze({
-  qwenApiKey: requireEnv('QWEN_API_KEY'),
+  get qwenApiKey(): string {
+    return requireEnv('QWEN_API_KEY');
+  },
   qwenBaseUrl: optionalEnv('QWEN_BASE_URL', 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1'),
   qwenModel: optionalEnv('QWEN_MODEL', 'qwen2.5-coder-32b-instruct'),
-  githubAppId: requireEnv('GITHUB_APP_ID'),
-  githubAppPrivateKey: requireEnv('GITHUB_APP_PRIVATE_KEY').replace(/\\n/g, '\n'),
-  apiSecret: requireEnv('API_SECRET'),
+  get githubAppId(): string {
+    return requireEnv('GITHUB_APP_ID');
+  },
+  get githubAppPrivateKey(): string {
+    return requireEnv('GITHUB_APP_PRIVATE_KEY').replace(/\\n/g, '\n');
+  },
+  get apiSecret(): string {
+    return requireEnv('API_SECRET');
+  },
 
   slackWebhookUrl: process.env['SLACK_WEBHOOK_URL'] || null,
 

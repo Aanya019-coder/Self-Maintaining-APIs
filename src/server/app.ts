@@ -25,6 +25,11 @@ function isAuthorized(authHeader: string | undefined): boolean {
 }
 
 export async function buildApp(deps: ServerDeps = {}): Promise<FastifyInstance> {
+  // Fail fast on server startup if required secrets are missing
+  void config.apiSecret;
+  void config.githubAppId;
+  void config.githubAppPrivateKey;
+
   const runPipelineFn = deps.runPipelineFn ?? runPipeline;
   const verifyInstallationFn = deps.verifyInstallationFn ?? verifyGitHubAppInstallation;
   const app = Fastify({ logger: false });

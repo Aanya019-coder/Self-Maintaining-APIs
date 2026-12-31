@@ -49,7 +49,7 @@ interface GrepCandidate {
   matchedLines: { line: number; text: string }[];
 }
 
-function buildSearchTerms(changes: BreakingChange[]): string[] {
+export function buildSearchTerms(changes: BreakingChange[]): string[] {
   const terms = new Set<string>();
   for (const change of changes) {
     terms.add(change.field);
@@ -63,7 +63,7 @@ function buildSearchTerms(changes: BreakingChange[]): string[] {
   return [...terms].filter(t => t.length > 2); // Skip very short terms that would false-positive
 }
 
-function collectCodeFiles(repoPath: string): string[] {
+export function collectCodeFiles(repoPath: string): string[] {
   const files: string[] = [];
 
   function walk(dir: string): void {
@@ -87,7 +87,7 @@ function collectCodeFiles(repoPath: string): string[] {
   return files;
 }
 
-function staticGrep(repoPath: string, files: string[], terms: string[]): GrepCandidate[] {
+export function staticGrep(repoPath: string, files: string[], terms: string[]): GrepCandidate[] {
   const candidates: GrepCandidate[] = [];
 
   for (const file of files) {
