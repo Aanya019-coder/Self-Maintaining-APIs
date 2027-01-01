@@ -143,15 +143,7 @@ code {
 /* ── Hero ── */
 .hero {
   text-align: center;
-  padding: 56px 0 52px;
-}
-
-.hero-logo {
-  height: clamp(64px, 10vw, 96px);
-  width: auto;
-  display: block;
-  margin: 0 auto 20px;
-  animation: heroFloatIn 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+  padding: 72px 0 56px;
 }
 
 .eyebrow {
