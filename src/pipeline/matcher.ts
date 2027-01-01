@@ -53,7 +53,81 @@ function toCamelCase(snake: string): string {
   return snake.replace(/_([a-z0-9])/g, (_, ch: string) => ch.toUpperCase());
 }
 
-export function buildSearchTerms(changes: BreakingChange[]): string[] {
+function toSnakeCase(camel: string): string {
+  return camel.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+}
+
+export function normalizeEndpointPath(path: string): string {
+  return path.replace(/\{[^}]+\}/g, '{*}');
+}
+
+export interface ResolvedSdkCall {
+  method: string;
+  path: string;
+  rawCall: string;
+}
+
+const KNOWN_SINGLE_RESOURCE_ACTIONS = new Set([
+  'retrieve',
+  'update',
+  'del',
+  'delete',
+  'confirm',
+  'capture',
+  'cancel',
+  'resume',
+]);
+
+const CUSTOM_COLLECTION_ACTIONS: Record<string, string> = {
+  createPreview: 'create_preview',
+  create_preview: 'create_preview',
+};
+
+/**
+ * Resolves a Stripe SDK call expression (e.g. "stripe.checkout.sessions.create")
+ * to its HTTP method and normalized OpenAPI path (e.g. POST /v1/checkout/sessions).
+ */
+export function resolveStripeSdkCall(lineOrCall: string): ResolvedSdkCall | null {
+  const match = lineOrCall.match(/\bstripe\.([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\s*\(/);
+  if (!match) return null;
+
+  const parts = match[1].split('.');
+  if (parts.length < 2) return null;
+
+  const action = parts[parts.length - 1];
+  const resourceParts = parts.slice(0, -1).map(toSnakeCase);
+  const basePath = `/v1/${resourceParts.join('/')}`;
+
+  if (action === 'create') {
+    return { method: 'POST', path: basePath, rawCall: `stripe.${match[1]}` };
+  }
+  if (action === 'list') {
+    return { method: 'GET', path: basePath, rawCall: `stripe.${match[1]}` };
+  }
+  if (action in CUSTOM_COLLECTION_ACTIONS) {
+    return {
+      method: 'POST',
+      path: `${basePath}/${CUSTOM_COLLECTION_ACTIONS[action]}`,
+      rawCall: `stripe.${match[1]}`,
+    };
+  }
+  if (action === 'retrieve') {
+    return { method: 'GET', path: `${basePath}/{*}`, rawCall: `stripe.${match[1]}` };
+  }
+  if (action === 'del' || action === 'delete') {
+    return { method: 'DELETE', path: `${basePath}/{*}`, rawCall: `stripe.${match[1]}` };
+  }
+  if (action === 'update') {
+    return { method: 'POST', path: `${basePath}/{*}`, rawCall: `stripe.${match[1]}` };
+  }
+  if (KNOWN_SINGLE_RESOURCE_ACTIONS.has(action)) {
+    return { method: 'POST', path: `${basePath}/{*}/${action}`, rawCall: `stripe.${match[1]}` };
+  }
+
+  return null;
+}
+
+export function getFieldSearchTerms(change: BreakingChange): string[] {
   const terms = new Set<string>();
   const addTerm = (raw: string) => {
     if (!raw || raw.length <= 2) return;
@@ -62,27 +136,199 @@ export function buildSearchTerms(changes: BreakingChange[]): string[] {
     if (camel.length > 2) terms.add(camel);
   };
 
-  for (const change of changes) {
-    addTerm(change.field);
-    // Also extract leaf name for nested dot-paths like "filters.countries" or "country_options.at.igic"
-    if (change.field.includes('.')) {
-      const leaf = change.field.split('.').pop() ?? '';
+  if (change.type === 'endpoint-removed') {
+    return [];
+  }
+
+  addTerm(change.field);
+  if (change.field.includes('.')) {
+    const leaf = change.field.split('.').pop() ?? '';
+    addTerm(leaf);
+  }
+  if (change.oldValue && change.oldValue !== 'existed' && change.oldValue !== 'active') {
+    addTerm(change.oldValue);
+    if (change.oldValue.includes('.')) {
+      const leaf = change.oldValue.split('.').pop() ?? '';
       addTerm(leaf);
     }
-    if (change.oldValue && change.oldValue !== 'existed' && change.oldValue !== 'active') {
-      addTerm(change.oldValue);
-      if (change.oldValue.includes('.')) {
-        const leaf = change.oldValue.split('.').pop() ?? '';
-        addTerm(leaf);
+  }
+
+  return [...terms].filter(t => t.length > 2);
+}
+
+/**
+ * Builds search terms from changed fields ONLY (never path words like "sessions").
+ */
+export function buildSearchTerms(changes: BreakingChange[]): string[] {
+  const terms = new Set<string>();
+  for (const change of changes) {
+    for (const t of getFieldSearchTerms(change)) {
+      terms.add(t);
+    }
+  }
+  return [...terms];
+}
+
+export interface ScannedMatches {
+  confirmedByChange: Map<BreakingChange, AffectedLocation[]>;
+  possibleMatches: AffectedLocation[];
+  allLocations: AffectedLocation[];
+}
+
+/**
+ * Deterministically matches repo source files against breaking changes:
+ * - For request parameter changes: requires an exact Stripe SDK call match (method + path)
+ *   AND the changed field in that call.
+ * - For indirect field references where no Stripe SDK call can be resolved on that line:
+ *   records them once per line in `possibleMatches`.
+ * - Never matches on path words such as "sessions".
+ */
+export function scanChangesInFiles(
+  repoPath: string,
+  codeFiles: string[],
+  changes: BreakingChange[]
+): ScannedMatches {
+  const confirmedByChange = new Map<BreakingChange, AffectedLocation[]>();
+  const possibleByLineKey = new Map<string, AffectedLocation>();
+  const allConfirmedLocations: AffectedLocation[] = [];
+
+  for (const change of changes) {
+    confirmedByChange.set(change, []);
+  }
+
+  for (const file of codeFiles) {
+    const relPath = relative(repoPath, file);
+    const content = readFileSync(file, 'utf-8');
+    const lines = content.split('\n');
+
+    let activeCall: ResolvedSdkCall | null = null;
+    let parenDepth = 0;
+
+    for (let i = 0; i < lines.length; i++) {
+      const lineNum = i + 1;
+      const lineText = lines[i].trimEnd();
+
+      const lineCall = resolveStripeSdkCall(lineText);
+      if (lineCall) {
+        activeCall = lineCall;
+        parenDepth = 0;
+      }
+
+      const resolvedCall = lineCall ?? activeCall;
+
+      if (activeCall) {
+        for (const ch of lineText) {
+          if (ch === '(') parenDepth++;
+          else if (ch === ')') parenDepth--;
+        }
+        if (parenDepth <= 0) {
+          activeCall = null;
+          parenDepth = 0;
+        }
+      }
+
+      let matchedAnyConfirmed = false;
+      const indirectReasons: string[] = [];
+
+      for (const change of changes) {
+        if (change.type === 'endpoint-removed') {
+          if (
+            resolvedCall &&
+            resolvedCall.method === change.method.toUpperCase() &&
+            resolvedCall.path === normalizeEndpointPath(change.path)
+          ) {
+            const loc: AffectedLocation = {
+              file: relPath,
+              startLine: lineNum,
+              endLine: lineNum,
+              codeSnippet: lineText,
+              confidence: 'high',
+              reason: `Calls ${resolvedCall.rawCall} (${resolvedCall.method} ${change.path})`,
+            };
+            confirmedByChange.get(change)!.push(loc);
+            allConfirmedLocations.push(loc);
+            matchedAnyConfirmed = true;
+          }
+          continue;
+        }
+
+        const fieldTerms = getFieldSearchTerms(change);
+        if (fieldTerms.length === 0) continue;
+
+        const hasField = fieldTerms.some((t) => lineText.includes(t));
+        if (!hasField) continue;
+
+        // For nested dot-paths (e.g. "filters.countries"), require the parent segment too if present in a call
+        if (change.field.includes('.')) {
+          const parts = change.field.split('.');
+          const parent = parts[parts.length - 2];
+          if (parent && !lineText.includes(parent) && !lineText.includes(toCamelCase(parent))) {
+            continue;
+          }
+        }
+
+        if (change.method !== 'SCHEMA') {
+          // Request parameter change
+          if (resolvedCall) {
+            const sameEndpoint =
+              resolvedCall.method === change.method.toUpperCase() &&
+              resolvedCall.path === normalizeEndpointPath(change.path);
+            if (sameEndpoint) {
+              const loc: AffectedLocation = {
+                file: relPath,
+                startLine: lineNum,
+                endLine: lineNum,
+                codeSnippet: lineText,
+                confidence: 'high',
+                reason: `Passes "${change.field}" to ${resolvedCall.rawCall} (${resolvedCall.method} ${change.path})`,
+              };
+              confirmedByChange.get(change)!.push(loc);
+              allConfirmedLocations.push(loc);
+              matchedAnyConfirmed = true;
+            }
+            // If resolvedCall is a DIFFERENT Stripe endpoint, it is NOT a match and NOT a possible match.
+          } else {
+            indirectReasons.push(`${change.field} (${change.method} ${change.path})`);
+          }
+        } else {
+          // SCHEMA change (response object access)
+          if (!resolvedCall) {
+            const loc: AffectedLocation = {
+              file: relPath,
+              startLine: lineNum,
+              endLine: lineNum,
+              codeSnippet: lineText,
+              confidence: 'medium',
+              reason: `References schema field "${change.field}"`,
+            };
+            confirmedByChange.get(change)!.push(loc);
+            allConfirmedLocations.push(loc);
+            matchedAnyConfirmed = true;
+          }
+        }
+      }
+
+      if (!matchedAnyConfirmed && indirectReasons.length > 0) {
+        const key = `${relPath}:${lineNum}`;
+        if (!possibleByLineKey.has(key)) {
+          possibleByLineKey.set(key, {
+            file: relPath,
+            startLine: lineNum,
+            endLine: lineNum,
+            codeSnippet: lineText,
+            confidence: 'low',
+            reason: `Possible indirect reference (call unresolved): ${indirectReasons[0]}`,
+          });
+        }
       }
     }
-    // Extract endpoint path segments for grep (e.g., "charges" from "/v1/charges")
-    const pathSegments = change.path
-      .split('/')
-      .filter(s => s && s !== 'v1' && !s.startsWith('#') && !s.startsWith('{'));
-    pathSegments.forEach(s => addTerm(s));
   }
-  return [...terms].filter(t => t.length > 2); // Skip very short terms that would false-positive
+
+  return {
+    confirmedByChange,
+    possibleMatches: [...possibleByLineKey.values()],
+    allLocations: allConfirmedLocations,
+  };
 }
 
 export function collectCodeFiles(repoPath: string): string[] {

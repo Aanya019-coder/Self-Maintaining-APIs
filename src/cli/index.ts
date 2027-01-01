@@ -218,6 +218,15 @@ program
       }
     }
 
+    console.log(`\n  Possible matches (indirect references, call unresolved) (${report.possibleMatches.length}):`);
+    if (report.possibleMatches.length === 0) {
+      console.log('    (none)');
+    } else {
+      for (const loc of report.possibleMatches) {
+        console.log(`    • ${loc.file}:${loc.startLine} [not checked] (possible match): ${loc.codeSnippet.trim()}`);
+      }
+    }
+
     console.log(`\n  No match found: ${report.noMatchFound.length} change(s) (collapsed; absence of a static match does not mean the repo is safe)`);
 
     console.log(`\n  Could not be searched (${report.couldNotBeSearched.length}):`);

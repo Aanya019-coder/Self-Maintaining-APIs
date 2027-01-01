@@ -117,12 +117,23 @@ describe('read-only report command', () => {
                 },
               },
             },
-            '/v1/tax/registrations': {
+            '/v1/payment_intents': {
               post: {
                 requestBody: {
                   content: {
                     'application/x-www-form-urlencoded': {
-                      schema: { properties: { unused_param: { type: 'string' } } },
+                      schema: { properties: { payment_method_types: { type: 'array' } } },
+                    },
+                  },
+                },
+              },
+            },
+            '/v1/financial_connections/sessions': {
+              post: {
+                requestBody: {
+                  content: {
+                    'application/x-www-form-urlencoded': {
+                      schema: { properties: { filters: { type: 'object', properties: { countries: { type: 'array' }, account_subcategories: { type: 'array' } } } } },
                     },
                   },
                 },
@@ -147,12 +158,23 @@ describe('read-only report command', () => {
                 },
               },
             },
-            '/v1/tax/registrations': {
+            '/v1/payment_intents': {
               post: {
                 requestBody: {
                   content: {
                     'application/x-www-form-urlencoded': {
                       schema: { properties: {} },
+                    },
+                  },
+                },
+              },
+            },
+            '/v1/financial_connections/sessions': {
+              post: {
+                requestBody: {
+                  content: {
+                    'application/x-www-form-urlencoded': {
+                      schema: { properties: { filters: { type: 'object', properties: { account_subcategories: { type: 'array' } } } } },
                     },
                   },
                 },
@@ -170,19 +192,22 @@ describe('read-only report command', () => {
       });
 
       assert.equal(report.autoFixableChanges.length, 0);
-      assert.equal(report.manualReviewChanges.length, 2);
+      assert.equal(report.manualReviewChanges.length, 3);
       assert.equal(report.searchedFilesCount, 1);
-      assert.equal(report.searchedChangesCount, 2);
+      assert.equal(report.searchedChangesCount, 3);
 
-      assert.equal(report.foundInCode.length, 1);
-      assert.equal(report.foundInCode[0].change.field, 'payment_method_types');
-      const lines = report.foundInCode[0].locations.map((l) => l.startLine);
-      assert.ok(lines.includes(4), 'Expected line 4 (stripe.checkout.sessions.create)');
-      assert.ok(lines.includes(6), 'Expected line 6 (camelCase paymentMethodTypes)');
-      assert.ok(lines.includes(7), 'Expected line 7 (stripe.paymentIntents.create)');
+      const checkoutMatch = report.foundInCode.find((f) => f.change.path === '/v1/checkout/sessions');
+      const piMatch = report.foundInCode.find((f) => f.change.path === '/v1/payment_intents');
+      assert.ok(checkoutMatch);
+      assert.deepEqual(checkoutMatch.locations.map((l) => l.startLine), [4]);
+      assert.ok(piMatch);
+      assert.deepEqual(piMatch.locations.map((l) => l.startLine), [7]);
+
+      assert.equal(report.possibleMatches.length, 1);
+      assert.equal(report.possibleMatches[0].startLine, 6);
 
       assert.equal(report.noMatchFound.length, 1);
-      assert.equal(report.noMatchFound[0].field, 'unused_param');
+      assert.equal(report.noMatchFound[0].field, 'filters.countries');
       assert.equal(report.couldNotBeSearched.length, 0);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });

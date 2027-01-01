@@ -2,7 +2,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import { diffSpecs } from './watcher.js';
 import { detectStripeVersion, filterChangesForRepo } from './version.js';
-import { buildSearchTerms, collectCodeFiles, matchAffectedCode, staticGrep } from './matcher.js';
+import {
+  buildSearchTerms,
+  collectCodeFiles,
+  matchAffectedCode,
+  scanChangesInFiles,
+} from './matcher.js';
 import { isTestFile } from './test-files.js';
 import type { LlmClient } from './llm.js';
 import type { AffectedLocation, BreakingChange, StripeVersionInfo, VersionConflict } from '../types.js';
@@ -49,6 +54,7 @@ export interface ReportResult {
   autoFixableChanges: BreakingChange[];
   manualReviewChanges: BreakingChange[];
   foundInCode: FoundChangeMatch[];
+  possibleMatches: AffectedLocation[];
   noMatchFound: BreakingChange[];
   couldNotBeSearched: UnsearchedChange[];
   affectedLocations: AffectedLocation[];
@@ -117,54 +123,54 @@ export async function runReport(options: ReportOptions): Promise<ReportResult> {
   const searchedChangesCount = applicableChanges.length;
 
   let affectedLocations: AffectedLocation[] = [];
+  let possibleMatches: AffectedLocation[] = [];
+  const foundInCode: FoundChangeMatch[] = [];
+  const noMatchFound: BreakingChange[] = [];
+  const couldNotBeSearched: UnsearchedChange[] = [];
+
   if (applicableChanges.length > 0 && searchedFilesCount > 0) {
+    const scanned = scanChangesInFiles(absRepoPath, codeFiles, applicableChanges);
+    possibleMatches = scanned.possibleMatches;
+
     if (options.allowAi) {
       affectedLocations = await matchAffectedCode(absRepoPath, applicableChanges, {
         allowAi: true,
         llmClient: options.llmClient,
       });
+      for (const change of applicableChanges) {
+        const changeTerms = buildSearchTerms([change]);
+        if (changeTerms.length === 0 && change.type !== 'endpoint-removed') {
+          couldNotBeSearched.push({ change, reason: 'No searchable identifier longer than 2 characters' });
+          continue;
+        }
+        const matchingLocs = affectedLocations.filter((loc) =>
+          changeTerms.some((term) => loc.codeSnippet.includes(term) || loc.reason.includes(term))
+        );
+        if (matchingLocs.length > 0) {
+          foundInCode.push({ change, locations: matchingLocs });
+        } else {
+          noMatchFound.push(change);
+        }
+      }
     } else {
-      const terms = buildSearchTerms(applicableChanges);
-      const candidates = staticGrep(absRepoPath, codeFiles, terms);
-      affectedLocations = candidates.flatMap((c) =>
-        c.matchedLines.map((m) => ({
-          file: c.relativePath,
-          startLine: m.line,
-          endLine: m.line,
-          codeSnippet: m.text,
-          confidence: 'medium' as const,
-          reason: `Static match for: ${c.matchedTerms.join(', ')} (AI disabled; pass --allow-ai to refine)`,
-        }))
-      );
+      affectedLocations = scanned.allLocations;
+      for (const change of applicableChanges) {
+        const changeTerms = buildSearchTerms([change]);
+        if (changeTerms.length === 0 && change.type !== 'endpoint-removed') {
+          couldNotBeSearched.push({ change, reason: 'No searchable identifier longer than 2 characters' });
+          continue;
+        }
+        const matchingLocs = scanned.confirmedByChange.get(change) ?? [];
+        if (matchingLocs.length > 0) {
+          foundInCode.push({ change, locations: matchingLocs });
+        } else {
+          noMatchFound.push(change);
+        }
+      }
     }
-  }
-
-  const foundInCode: FoundChangeMatch[] = [];
-  const noMatchFound: BreakingChange[] = [];
-  const couldNotBeSearched: UnsearchedChange[] = [];
-
-  for (const change of applicableChanges) {
-    if (searchedFilesCount === 0) {
+  } else {
+    for (const change of applicableChanges) {
       couldNotBeSearched.push({ change, reason: 'No non-test source files found in repository' });
-      continue;
-    }
-
-    const changeTerms = buildSearchTerms([change]);
-    if (changeTerms.length === 0) {
-      couldNotBeSearched.push({ change, reason: 'No searchable identifier longer than 2 characters' });
-      continue;
-    }
-
-    const matchingLocs = affectedLocations.filter((loc) =>
-      changeTerms.some(
-        (term) => loc.codeSnippet.includes(term) || loc.reason.includes(term)
-      )
-    );
-
-    if (matchingLocs.length > 0) {
-      foundInCode.push({ change, locations: matchingLocs });
-    } else {
-      noMatchFound.push(change);
     }
   }
 
@@ -184,6 +190,7 @@ export async function runReport(options: ReportOptions): Promise<ReportResult> {
     autoFixableChanges,
     manualReviewChanges,
     foundInCode,
+    possibleMatches,
     noMatchFound,
     couldNotBeSearched,
     affectedLocations,
