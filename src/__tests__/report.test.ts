@@ -213,4 +213,154 @@ describe('read-only report command', () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('ignores comments and matches Invoice.date only on invoice objects (not customer.date), listing ambiguous objects once in possibleMatches', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'patchpilot-schema-obj-'));
+    try {
+      const repoDir = join(tempDir, 'repo');
+      mkdirSync(join(repoDir, 'src'), { recursive: true });
+      writeFileSync(
+        join(repoDir, 'package.json'),
+        JSON.stringify({ name: 'schema-obj-app', dependencies: { stripe: '^17.0.0' } })
+      );
+      writeFileSync(
+        join(repoDir, 'src/billing.ts'),
+        [
+          `// invoice.date was renamed to created`,
+          `/**`,
+          ` * Reads invoice.date for display`,
+          ` */`,
+          `export function readDates(customer: any, invoice: any, data: any) {`,
+          `  const custDate = customer.date; // unrelated customer.date`,
+          `  const invDate = invoice.date;`,
+          `  const unknownDate = data.date;`,
+          `  return { custDate, invDate, unknownDate };`,
+          `}`,
+        ].join('\n')
+      );
+
+      const oldSpec = join(tempDir, 'old.json');
+      const newSpec = join(tempDir, 'new.json');
+      writeFileSync(
+        oldSpec,
+        JSON.stringify({
+          info: { version: '2022-11-15' },
+          components: {
+            schemas: {
+              Invoice: {
+                properties: {
+                  date: { type: 'integer', description: 'Invoice date timestamp' },
+                },
+              },
+            },
+          },
+        })
+      );
+      writeFileSync(
+        newSpec,
+        JSON.stringify({
+          info: { version: '2024-04-10' },
+          components: {
+            schemas: {
+              Invoice: {
+                properties: {
+                  created: { type: 'integer', description: 'Created timestamp (replaced date)' },
+                },
+              },
+            },
+          },
+        })
+      );
+
+      const report = await runReport({
+        repoPath: repoDir,
+        from: oldSpec,
+        to: newSpec,
+        allowAi: false,
+      });
+
+      assert.equal(report.foundInCode.length, 1);
+      assert.deepEqual(
+        report.foundInCode[0].locations.map((l) => l.startLine),
+        [7]
+      );
+
+      assert.deepEqual(
+        report.possibleMatches.map((l) => l.startLine),
+        [8]
+      );
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('confirms injected client = stripe calls in demo-repo (customers.js:12 and payments.js:10) and rejects unrelated client.customers.create', async () => {
+    const demoReport = await runReport({
+      repoPath: demoRepoPath,
+      from: oldSpecPath,
+      to: newSpecPath,
+      allowAi: false,
+    });
+
+    const customersEndpointMatch = demoReport.foundInCode.find(
+      (f) => f.change.path === '/v1/customers' && f.change.method === 'POST' && f.change.field === 'account_balance'
+    );
+    assert.ok(customersEndpointMatch, 'Expected POST /v1/customers account_balance match');
+    assert.ok(
+      customersEndpointMatch.locations.some((l) => l.file === 'src/customers.js' && l.startLine === 12),
+      'Expected customers.js:12 to be confirmed for POST /v1/customers'
+    );
+
+    const chargesDeprecationMatch = demoReport.foundInCode.find(
+      (f) => f.change.path === '/v1/charges' && f.change.method === 'POST' && f.change.type === 'endpoint-removed'
+    );
+    assert.ok(chargesDeprecationMatch, 'Expected POST /v1/charges deprecation match');
+    assert.deepEqual(
+      chargesDeprecationMatch.locations.map((l) => ({ file: l.file, line: l.startLine })),
+      [{ file: 'src/payments.js', line: 10 }],
+      'Expected POST /v1/charges deprecation to list each call once, at its first line (payments.js:10)'
+    );
+
+    // Now test an unrelated `client.customers.create` where `client` does NOT come from Stripe
+    const tempDir = mkdtempSync(join(tmpdir(), 'patchpilot-unrelated-client-'));
+    try {
+      const repoDir = join(tempDir, 'repo');
+      mkdirSync(join(repoDir, 'src'), { recursive: true });
+      writeFileSync(
+        join(repoDir, 'package.json'),
+        JSON.stringify({ name: 'unrelated-client-app', dependencies: { stripe: '^17.0.0' } })
+      );
+      writeFileSync(
+        join(repoDir, 'src/other.js'),
+        [
+          `import Stripe from 'stripe';`,
+          `const stripe = new Stripe(process.env.STRIPE_KEY);`,
+          `export function unrelated(client) {`,
+          `  return client.customers.create({ account_balance: 100 });`,
+          `}`,
+          `export function real(client = stripe) {`,
+          `  return client.customers.create({ account_balance: 200 });`,
+          `}`,
+        ].join('\n')
+      );
+
+      const report = await runReport({
+        repoPath: repoDir,
+        from: oldSpecPath,
+        to: newSpecPath,
+        allowAi: false,
+      });
+
+      const postCustomers = report.foundInCode.find(
+        (f) => f.change.path === '/v1/customers' && f.change.method === 'POST' && f.change.field === 'account_balance'
+      );
+      assert.ok(postCustomers);
+      assert.deepEqual(
+        postCustomers.locations.map((l) => l.startLine),
+        [7]
+      );
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

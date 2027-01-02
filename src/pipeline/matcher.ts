@@ -87,41 +87,50 @@ const CUSTOM_COLLECTION_ACTIONS: Record<string, string> = {
  * Resolves a Stripe SDK call expression (e.g. "stripe.checkout.sessions.create")
  * to its HTTP method and normalized OpenAPI path (e.g. POST /v1/checkout/sessions).
  */
-export function resolveStripeSdkCall(lineOrCall: string): ResolvedSdkCall | null {
-  const match = lineOrCall.match(/\bstripe\.([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\s*\(/);
+export function resolveStripeSdkCall(
+  lineOrCall: string,
+  stripeClientVars: Set<string> = new Set(['stripe'])
+): ResolvedSdkCall | null {
+  if (stripeClientVars.size === 0) return null;
+  const varGroup = [...stripeClientVars].map(escapeRegExp).join('|');
+  const match = lineOrCall.match(
+    new RegExp(`\\b(${varGroup})\\.([a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+)\\s*\\(`)
+  );
   if (!match) return null;
 
-  const parts = match[1].split('.');
+  const clientName = match[1];
+  const parts = match[2].split('.');
   if (parts.length < 2) return null;
 
   const action = parts[parts.length - 1];
   const resourceParts = parts.slice(0, -1).map(toSnakeCase);
   const basePath = `/v1/${resourceParts.join('/')}`;
+  const rawCall = `${clientName}.${match[2]}`;
 
   if (action === 'create') {
-    return { method: 'POST', path: basePath, rawCall: `stripe.${match[1]}` };
+    return { method: 'POST', path: basePath, rawCall };
   }
   if (action === 'list') {
-    return { method: 'GET', path: basePath, rawCall: `stripe.${match[1]}` };
+    return { method: 'GET', path: basePath, rawCall };
   }
   if (action in CUSTOM_COLLECTION_ACTIONS) {
     return {
       method: 'POST',
       path: `${basePath}/${CUSTOM_COLLECTION_ACTIONS[action]}`,
-      rawCall: `stripe.${match[1]}`,
+      rawCall,
     };
   }
   if (action === 'retrieve') {
-    return { method: 'GET', path: `${basePath}/{*}`, rawCall: `stripe.${match[1]}` };
+    return { method: 'GET', path: `${basePath}/{*}`, rawCall };
   }
   if (action === 'del' || action === 'delete') {
-    return { method: 'DELETE', path: `${basePath}/{*}`, rawCall: `stripe.${match[1]}` };
+    return { method: 'DELETE', path: `${basePath}/{*}`, rawCall };
   }
   if (action === 'update') {
-    return { method: 'POST', path: `${basePath}/{*}`, rawCall: `stripe.${match[1]}` };
+    return { method: 'POST', path: `${basePath}/{*}`, rawCall };
   }
   if (KNOWN_SINGLE_RESOURCE_ACTIONS.has(action)) {
-    return { method: 'POST', path: `${basePath}/{*}/${action}`, rawCall: `stripe.${match[1]}` };
+    return { method: 'POST', path: `${basePath}/{*}/${action}`, rawCall };
   }
 
   return null;
@@ -175,12 +184,176 @@ export interface ScannedMatches {
   allLocations: AffectedLocation[];
 }
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripCodeComments(
+  line: string,
+  inBlockComment: boolean
+): { code: string; inBlockComment: boolean } {
+  const trimmed = line.trim();
+  if (!inBlockComment && trimmed.startsWith('#')) {
+    return { code: '', inBlockComment: false };
+  }
+
+  let result = '';
+  let i = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let escaped = false;
+  let block = inBlockComment;
+
+  while (i < line.length) {
+    const ch = line[i];
+    const next = line[i + 1];
+
+    if (block) {
+      if (ch === '*' && next === '/') {
+        block = false;
+        i += 2;
+      } else {
+        i++;
+      }
+      continue;
+    }
+
+    if (escaped) {
+      result += ch;
+      escaped = false;
+      i++;
+      continue;
+    }
+
+    if ((inSingle || inDouble || inTemplate) && ch === '\\') {
+      result += ch;
+      escaped = true;
+      i++;
+      continue;
+    }
+
+    if (!inDouble && !inTemplate && ch === "'") {
+      inSingle = !inSingle;
+      result += ch;
+      i++;
+      continue;
+    }
+    if (!inSingle && !inTemplate && ch === '"') {
+      inDouble = !inDouble;
+      result += ch;
+      i++;
+      continue;
+    }
+    if (!inSingle && !inDouble && ch === '`') {
+      inTemplate = !inTemplate;
+      result += ch;
+      i++;
+      continue;
+    }
+
+    if (!inSingle && !inDouble && !inTemplate) {
+      if (ch === '/' && next === '/') {
+        break;
+      }
+      if (ch === '/' && next === '*') {
+        block = true;
+        i += 2;
+        continue;
+      }
+    }
+
+    result += ch;
+    i++;
+  }
+
+  return { code: result, inBlockComment: block };
+}
+
+function lineHasIdentifier(codeLine: string, term: string): boolean {
+  const re = new RegExp(`(?:^|[^a-zA-Z0-9_$])${escapeRegExp(term)}(?:$|[^a-zA-Z0-9_$])`);
+  return re.test(codeLine);
+}
+
+const GENERIC_OBJECT_NAMES = new Set([
+  'obj',
+  'object',
+  'data',
+  'item',
+  'payload',
+  'record',
+  'row',
+  'res',
+  'resp',
+  'response',
+  'result',
+  'body',
+  'input',
+  'params',
+  'args',
+  'val',
+  'value',
+  'target',
+  'src',
+]);
+
+function extractSchemaName(path: string): string | null {
+  const prefix = '#/components/schemas/';
+  if (!path.startsWith(prefix)) return null;
+  return path.slice(prefix.length) || null;
+}
+
+function isMatchingSchemaObject(objName: string, schemaName: string): boolean {
+  const objLower = objName.toLowerCase();
+  const schemaLower = schemaName.toLowerCase();
+  const schemaSnake = toSnakeCase(schemaName).toLowerCase();
+  return (
+    objLower === schemaLower ||
+    objLower === schemaSnake ||
+    objLower.endsWith(schemaLower) ||
+    objLower.endsWith(schemaSnake)
+  );
+}
+
+/**
+ * Classifies how a schema field appears on a code line:
+ * - 'confirmed': accessed on an object whose name matches the Stripe schema (e.g. invoice.date)
+ * - 'unrelated': accessed on a clearly different named object (e.g. customer.date for Invoice.date)
+ * - 'ambiguous': object cannot be determined (e.g. obj.date or destructured { date })
+ */
+function classifySchemaFieldAccess(
+  codeLine: string,
+  fieldTerms: string[],
+  schemaName: string | null
+): 'confirmed' | 'unrelated' | 'ambiguous' {
+  for (const term of fieldTerms) {
+    const dotRe = new RegExp(
+      `([a-zA-Z_$][a-zA-Z0-9_$]*)\\s*\\??\\.\\s*${escapeRegExp(term)}(?![a-zA-Z0-9_$])`,
+      'g'
+    );
+    let match: RegExpExecArray | null;
+    while ((match = dotRe.exec(codeLine)) !== null) {
+      const objName = match[1];
+      if (schemaName && isMatchingSchemaObject(objName, schemaName)) {
+        return 'confirmed';
+      }
+      if (!GENERIC_OBJECT_NAMES.has(objName.toLowerCase())) {
+        return 'unrelated';
+      }
+      return 'ambiguous';
+    }
+  }
+  return 'ambiguous';
+}
+
 /**
  * Deterministically matches repo source files against breaking changes:
+ * - Ignores comments (single-line, block/JSDoc, and `#` comments).
  * - For request parameter changes: requires an exact Stripe SDK call match (method + path)
  *   AND the changed field in that call.
- * - For indirect field references where no Stripe SDK call can be resolved on that line:
- *   records them once per line in `possibleMatches`.
+ * - For schema response field changes: confirms only when accessed on the matching
+ *   Stripe object (e.g. invoice.date); ignores unrelated objects (e.g. customer.date);
+ *   lists ambiguous references once under `possibleMatches`.
  * - Never matches on path words such as "sessions".
  */
 export function scanChangesInFiles(
@@ -203,12 +376,54 @@ export function scanChangesInFiles(
 
     let activeCall: ResolvedSdkCall | null = null;
     let parenDepth = 0;
+    let braceDepth = 0;
+    let inBlockComment = false;
+    const moduleStripeVars = new Set<string>(['stripe']);
+    const localStripeVars = new Set<string>();
 
     for (let i = 0; i < lines.length; i++) {
       const lineNum = i + 1;
-      const lineText = lines[i].trimEnd();
+      const rawLineText = lines[i].trimEnd();
+      const stripped = stripCodeComments(rawLineText, inBlockComment);
+      inBlockComment = stripped.inBlockComment;
+      const codeLine = stripped.code;
 
-      const lineCall = resolveStripeSdkCall(lineText);
+      if (!codeLine.trim()) {
+        continue;
+      }
+
+      const targetVarSet = braceDepth === 0 ? moduleStripeVars : localStripeVars;
+
+      // Track variables initialized directly from Stripe (e.g. const client = new Stripe(...))
+      const newStripeMatch = codeLine.match(
+        /(?:const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*(?:new\s+)?Stripe\s*\(/
+      );
+      if (newStripeMatch) {
+        targetVarSet.add(newStripeMatch[1]);
+      }
+
+      // Track aliases of known Stripe client variables (e.g. const sdk = stripe)
+      const aliasMatch = codeLine.match(
+        /(?:const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*([a-zA-Z_$][a-zA-Z0-9_$]*)\s*;?$/
+      );
+      if (aliasMatch && (moduleStripeVars.has(aliasMatch[2]) || localStripeVars.has(aliasMatch[2]))) {
+        targetVarSet.add(aliasMatch[1]);
+      }
+
+      // Track default parameters in function signatures (e.g. function createCustomer(..., client = stripe))
+      if (/\bfunction\b|=>|\([^)]*=/.test(codeLine)) {
+        const defaultParamRe = /([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*([a-zA-Z_$][a-zA-Z0-9_$]*)/g;
+        let dpMatch: RegExpExecArray | null;
+        while ((dpMatch = defaultParamRe.exec(codeLine)) !== null) {
+          if (moduleStripeVars.has(dpMatch[2]) || localStripeVars.has(dpMatch[2])) {
+            localStripeVars.add(dpMatch[1]);
+          }
+        }
+      }
+
+      const activeStripeVars = new Set([...moduleStripeVars, ...localStripeVars]);
+
+      const lineCall = resolveStripeSdkCall(codeLine, activeStripeVars);
       if (lineCall) {
         activeCall = lineCall;
         parenDepth = 0;
@@ -217,7 +432,7 @@ export function scanChangesInFiles(
       const resolvedCall = lineCall ?? activeCall;
 
       if (activeCall) {
-        for (const ch of lineText) {
+        for (const ch of codeLine) {
           if (ch === '(') parenDepth++;
           else if (ch === ')') parenDepth--;
         }
@@ -233,17 +448,17 @@ export function scanChangesInFiles(
       for (const change of changes) {
         if (change.type === 'endpoint-removed') {
           if (
-            resolvedCall &&
-            resolvedCall.method === change.method.toUpperCase() &&
-            resolvedCall.path === normalizeEndpointPath(change.path)
+            lineCall &&
+            lineCall.method === change.method.toUpperCase() &&
+            lineCall.path === normalizeEndpointPath(change.path)
           ) {
             const loc: AffectedLocation = {
               file: relPath,
               startLine: lineNum,
               endLine: lineNum,
-              codeSnippet: lineText,
+              codeSnippet: rawLineText,
               confidence: 'high',
-              reason: `Calls ${resolvedCall.rawCall} (${resolvedCall.method} ${change.path})`,
+              reason: `Calls ${lineCall.rawCall} (${lineCall.method} ${change.path})`,
             };
             confirmedByChange.get(change)!.push(loc);
             allConfirmedLocations.push(loc);
@@ -255,14 +470,14 @@ export function scanChangesInFiles(
         const fieldTerms = getFieldSearchTerms(change);
         if (fieldTerms.length === 0) continue;
 
-        const hasField = fieldTerms.some((t) => lineText.includes(t));
+        const hasField = fieldTerms.some((t) => lineHasIdentifier(codeLine, t));
         if (!hasField) continue;
 
-        // For nested dot-paths (e.g. "filters.countries"), require the parent segment too if present in a call
+        // For nested dot-paths (e.g. "filters.countries"), require the parent segment too
         if (change.field.includes('.')) {
           const parts = change.field.split('.');
           const parent = parts[parts.length - 2];
-          if (parent && !lineText.includes(parent) && !lineText.includes(toCamelCase(parent))) {
+          if (parent && !lineHasIdentifier(codeLine, parent) && !lineHasIdentifier(codeLine, toCamelCase(parent))) {
             continue;
           }
         }
@@ -278,7 +493,7 @@ export function scanChangesInFiles(
                 file: relPath,
                 startLine: lineNum,
                 endLine: lineNum,
-                codeSnippet: lineText,
+                codeSnippet: rawLineText,
                 confidence: 'high',
                 reason: `Passes "${change.field}" to ${resolvedCall.rawCall} (${resolvedCall.method} ${change.path})`,
               };
@@ -293,17 +508,23 @@ export function scanChangesInFiles(
         } else {
           // SCHEMA change (response object access)
           if (!resolvedCall) {
-            const loc: AffectedLocation = {
-              file: relPath,
-              startLine: lineNum,
-              endLine: lineNum,
-              codeSnippet: lineText,
-              confidence: 'medium',
-              reason: `References schema field "${change.field}"`,
-            };
-            confirmedByChange.get(change)!.push(loc);
-            allConfirmedLocations.push(loc);
-            matchedAnyConfirmed = true;
+            const schemaName = extractSchemaName(change.path);
+            const access = classifySchemaFieldAccess(codeLine, fieldTerms, schemaName);
+            if (access === 'confirmed') {
+              const loc: AffectedLocation = {
+                file: relPath,
+                startLine: lineNum,
+                endLine: lineNum,
+                codeSnippet: rawLineText,
+                confidence: 'medium',
+                reason: `References ${schemaName ?? 'schema'} field "${change.field}"`,
+              };
+              confirmedByChange.get(change)!.push(loc);
+              allConfirmedLocations.push(loc);
+              matchedAnyConfirmed = true;
+            } else if (access === 'ambiguous') {
+              indirectReasons.push(`${schemaName ?? 'schema'}.${change.field}`);
+            }
           }
         }
       }
@@ -315,11 +536,20 @@ export function scanChangesInFiles(
             file: relPath,
             startLine: lineNum,
             endLine: lineNum,
-            codeSnippet: lineText,
+            codeSnippet: rawLineText,
             confidence: 'low',
             reason: `Possible indirect reference (call unresolved): ${indirectReasons[0]}`,
           });
         }
+      }
+
+      for (const ch of codeLine) {
+        if (ch === '{') braceDepth++;
+        else if (ch === '}') braceDepth--;
+      }
+      if (braceDepth <= 0) {
+        braceDepth = 0;
+        localStripeVars.clear();
       }
     }
   }

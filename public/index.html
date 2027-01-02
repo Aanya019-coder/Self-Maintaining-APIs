@@ -162,26 +162,23 @@ npm run build</code></pre>
   AI refinement:     disabled (static grep only; pass --allow-ai to refine)
   Stripe API ver:    unknown (changes not skipped)
 
-  Found in your code (3 change(s) across 2 file(s)):
-    • [field-renamed] Response field "account_balance" was renamed to "balance" on Customer schema
-      - src/customers.js:6 [not checked]: * Creates a customer with account_balance (deprecated — renamed to balance).
-      - src/customers.js:8 [not checked]: export async function createCustomer(email, name, accountBalance, client = stripe) {
+  Found in your code (5 change(s) across 3 file(s)):
+    • [endpoint-removed] POST /v1/charges is now deprecated [needs manual review]
+      - src/payments.js:10 [not checked]: const charge = await client.charges.create({
+    • [field-renamed] Parameter "account_balance" was renamed to "balance" on POST /v1/customers
       - src/customers.js:12 [not checked]: account_balance: accountBalance,
+    • [field-renamed] Response field "account_balance" was renamed to "balance" on Customer schema
       - src/customers.js:18 [not checked]: balance: customer.account_balance,
     • [field-removed] Response field "default_source" was removed from Customer schema [needs manual review]
-      - src/customers.js:27 [not checked]: default_source: sourceId,
       - src/customers.js:32 [not checked]: defaultSource: customer.default_source,
     • [field-renamed] Response field "date" was renamed to "created" on Invoice schema
-      - src/customers.js:23 [not checked]: * Updates the customer's default source (deprecated — renamed to default_payment_method).
-      - src/customers.js:26 [not checked]: const customer = await client.customers.update(customerId, {
-      - src/webhooks.js:3 [not checked]: * References invoice.date which was renamed to invoice.created.
       - src/webhooks.js:9 [not checked]: console.log(`Invoice ${invoice.id} paid on ${new Date(invoice.date * 1000).toISOString()}`);
       - src/webhooks.js:13 [not checked]: paidAt: invoice.date,
 
-  Possible matches (indirect references, call unresolved) (0):
-    (none)
+  Possible matches (indirect references, call unresolved) (1):
+    • src/customers.js:8 [not checked] (possible match): export async function createCustomer(email, name, accountBalance, client = stripe) {
 
-  No match found: 2 change(s) (collapsed; absence of a static match does not mean the repo is safe)
+  No match found: 0 change(s) (collapsed; absence of a static match does not mean the repo is safe)
 
   Could not be searched (0):
     (none)

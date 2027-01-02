@@ -184,7 +184,7 @@ program
       process.exit(1);
     }
 
-    console.log(styleText('cyan', `🔍 Comparing Stripe specs ${opts.from} → ${opts.to} against ${absPath}...`));
+    console.log(styleText('cyan', `🔍 Comparing Stripe specs ${opts.from} → ${opts.to} against ${targetRepo}...`));
     const report = await runReport({
       repoPath: absPath,
       from: opts.from,
